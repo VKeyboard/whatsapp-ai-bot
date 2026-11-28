@@ -1,7 +1,7 @@
 import http from 'http';
 import pino from 'pino';
 import QRCode from 'qrcode';
-import makeWASocket, { DisconnectReason, initAuthCreds, BufferJSON, proto, fetchLatestBaileysVersion, useMultiFileAuthState } from '@whiskeysockets/baileys';
+import makeWASocket, { DisconnectReason, initAuthCreds, BufferJSON, proto, fetchLatestBaileysVersion, useMultiFileAuthState, Browsers } from '@whiskeysockets/baileys';
 
 const { SUPABASE_URL, SUPABASE_KEY, GEMINI_API_KEY, PAIR_PHONE, ADMIN_TOKEN } = process.env;
 const MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
@@ -60,7 +60,7 @@ let curSock = null, lastQR = null, status = 'starting', pairCode = null;
 async function start() {
   const { state, saveCreds } = SUPABASE_URL ? await useDbAuth() : await useMultiFileAuthState('./auth');
   const { version } = await fetchLatestBaileysVersion();
-  const sock = makeWASocket({ version, auth: state, logger, printQRInTerminal: false, browser: ['Ubuntu', 'Chrome', '22.0'], markOnlineOnConnect: false });
+  const sock = makeWASocket({ version, auth: state, logger, printQRInTerminal: false, browser: Browsers.ubuntu('Chrome'), markOnlineOnConnect: false });
   curSock = sock;
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
@@ -69,7 +69,7 @@ async function start() {
     if (connection === 'open') { status = 'connected'; lastQR = null; pairCode = null; console.log('connected'); }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode; status = 'closed:' + code;
-      if (code === DisconnectReason.loggedOut) { if (SUPABASE_URL) await dbDel('creds'); console.log('logged out'); }
+      if (code === DisconnectReason.loggedOut) { if (SUPABASE_URL) await dbDel('creds'); else (await import('fs')).rmSync('./auth', { recursive: true, force: true }); console.log('logged out'); }
       setTimeout(start, 3000);
     }
   });
