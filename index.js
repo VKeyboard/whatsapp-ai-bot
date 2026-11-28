@@ -1,7 +1,10 @@
 import http from 'http';
 import pino from 'pino';
+import { spawn } from 'child_process';
+import ffmpegPath from 'ffmpeg-static';
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import QRCode from 'qrcode';
-import makeWASocket, { DisconnectReason, initAuthCreds, BufferJSON, proto, fetchLatestBaileysVersion, useMultiFileAuthState, Browsers } from '@whiskeysockets/baileys';
+import makeWASocket, { DisconnectReason, initAuthCreds, BufferJSON, proto, fetchLatestBaileysVersion, useMultiFileAuthState, Browsers, downloadMediaMessage } from '@whiskeysockets/baileys';
 
 const { SUPABASE_URL, SUPABASE_KEY, GEMINI_API_KEY, PAIR_PHONE, ADMIN_TOKEN } = process.env;
 const MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
@@ -22,18 +25,64 @@ async function useDbAuth() {
     saveCreds: () => dbSet('creds', creds) };
 }
 
-// ---- Gemini
+// ---- Gemini (with model fallback: free-tier quota is per model)
+const CHAT_MODELS = (process.env.CHAT_MODELS || 'gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.8-flash,gemini-3.7-flash,gemini-2.5-flash').split(',');
+const SITE_MODELS = (process.env.SITE_MODELS || 'gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite').split(',');
+async function gen(models, body) {
+  let last = 'no model';
+  for (const m of models) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY }, body: JSON.stringify(body) });
+      const j = await r.json();
+      const t = (j?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+      if (t) return t;
+      last = `${m}: ${j?.error?.message || r.status}`.slice(0, 200);
+      console.error('gemini fail', last);
+    } catch (e) { last = `${m}: ${e.message}`; console.error('gemini err', last); }
+  }
+  throw new Error(last);
+}
 const hist = new Map();
-async function ask(jid, text) {
+async function ask(jid, text, voice) {
   const h = hist.get(jid) || []; h.push({ role: 'user', parts: [{ text }] });
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
-    body: JSON.stringify({ systemInstruction: { parts: [{ text: SYSTEM }] }, contents: h.slice(-20) }) });
-  const j = await r.json();
-  const out = j?.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || 'معلش حصلت مشكلة، جرب تاني.';
+  const sys = SYSTEM + (voice ? ' الرد هيتحول لرسالة صوتية، فخليه قصير (جملتين تلاتة) وبدون رموز أو قوائم أو روابط.' : '');
+  const out = await gen(CHAT_MODELS, { systemInstruction: { parts: [{ text: sys }] }, contents: h.slice(-20) });
   h.push({ role: 'model', parts: [{ text: out }] }); hist.set(jid, h.slice(-20));
   return out;
 }
+async function transcribe(buf, mime) {
+  if (process.env.GROQ_API_KEY) {
+    try {
+      const fd = new FormData();
+      fd.append('file', new Blob([buf], { type: mime || 'audio/ogg' }), 'voice.ogg');
+      fd.append('model', process.env.GROQ_STT_MODEL || 'whisper-large-v3-turbo');
+      fd.append('response_format', 'text');
+      const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: 'Bearer ' + process.env.GROQ_API_KEY }, body: fd });
+      const t = (await r.text()).trim();
+      if (r.ok && t) return t;
+      console.error('groq stt fail', r.status, t.slice(0, 150));
+    } catch (e) { console.error('groq stt err', e.message); }
+  }
+  return gen(CHAT_MODELS, { contents: [{ parts: [{ text: 'اكتب نص الكلام في المقطع الصوتي حرفيا بنفس اللغة واللهجة، بدون أي إضافة أو شرح. لو مفيش كلام اكتب: [فاضي]' }, { inline_data: { mime_type: mime || 'audio/ogg', data: buf.toString('base64') } }] }] });
+}
 
+// ---- Voice reply: Edge neural TTS (free) -> ogg/opus voice note
+const TTS_VOICE = process.env.TTS_VOICE || 'ar-EG-SalmaNeural';
+async function speak(text) {
+  const clean = text.replace(/[*_#`>~\[\]()]/g, ' ').replace(/https?:\/\/\S+/g, '').slice(0, 900);
+  const tts = new MsEdgeTTS();
+  await tts.setMetadata(TTS_VOICE, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+  const r = tts.toStream(clean); const ch = [];
+  for await (const c of (r.audioStream || r)) ch.push(c);
+  const mp3 = Buffer.concat(ch);
+  if (mp3.length < 500) throw new Error('tts empty');
+  return new Promise((res, rej) => {
+    const p = spawn(ffmpegPath, ['-i', 'pipe:0', '-c:a', 'libopus', '-b:a', '32k', '-ar', '48000', '-ac', '1', '-f', 'ogg', 'pipe:1']);
+    const out = []; p.stdout.on('data', d => out.push(d)); p.on('error', rej);
+    p.on('close', c => c === 0 ? res(Buffer.concat(out)) : rej(new Error('ffmpeg ' + c)));
+    p.stdin.on('error', () => {}); p.stdin.end(mp3);
+  });
+}
 
 // ---- Site builder: Gemini writes HTML, deed.page publishes it (free, no key)
 const SITE_RE = /^\s*(\/site|\/موقع|اعمل(?:لي|ي)?\s+(?:لي\s+)?موقع|اعمل\s+موقع|انشئ\s+موقع|أنشئ\s+موقع|make a site|build a site|create a site)\s*[:،-]?\s*(.*)$/is;
@@ -42,12 +91,9 @@ Rules: Reply with the HTML only, no markdown fences. Inline CSS in <style>. No e
 User request:
 ${d}`;
 async function buildSite(desc) {
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.SITE_MODEL || 'gemini-2.5-flash'}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
-    body: JSON.stringify({ contents: [{ parts: [{ text: SITE_PROMPT(desc) }] }], generationConfig: { temperature: 0.7, maxOutputTokens: 8192 } }) });
-  const j = await r.json();
-  let html = (j?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+  let html = await gen(SITE_MODELS, { contents: [{ parts: [{ text: SITE_PROMPT(desc) }] }], generationConfig: { temperature: 0.7, maxOutputTokens: 8192 } });
   html = html.replace(/^```[a-zA-Z]*\n?/, '').replace(/\n?```$/, '').trim();
-  if (!/<html/i.test(html)) throw new Error('gemini: no html (' + (j?.error?.message || r.status) + ')');
+  if (!/<html/i.test(html)) throw new Error('gemini: no html');
   const slug = 'site-' + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3);
   const p = await fetch(`https://deed.page/v1/sites?slug=${slug}&ref=instinct-bot`, { method: 'PUT', headers: { 'X-Client': 'Instinct-SiteBot/1.0', 'Content-Type': 'text/html; charset=utf-8' }, body: html });
   const d = await p.json().catch(() => ({}));
@@ -73,25 +119,48 @@ async function start() {
       setTimeout(start, 3000);
     }
   });
+  const flows = new Map(); // jid -> { step, data }
+  const QS = ['اسم الموقع أو النشاط إيه؟', 'عايز الشكل والألوان إزاي؟ (مثلا: عصري، غامق، ألوان هادية)', 'إيه المحتوى والأقسام اللي عايزها؟ (مثلا: من نحن، الخدمات، تواصل معنا)'];
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
     for (const m of messages) {
-      if (m.key.fromMe || !m.message || m.key.remoteJid.endsWith('@g.us') || m.key.remoteJid === 'status@broadcast') continue;
-      const text = m.message.conversation || m.message.extendedTextMessage?.text;
-      if (!text) continue;
-      const sm = text.match(SITE_RE);
-      if (sm) {
-        const desc = sm[2].trim();
-        try {
-          if (!desc) { await sock.sendMessage(m.key.remoteJid, { text: 'اكتب وصف الموقع بعد الأمر، مثال: اعمل موقع لمطعم فلافل في الجيزة' }, { quoted: m }); continue; }
-          await sock.sendMessage(m.key.remoteJid, { text: 'تمام، بعمل الموقع دلوقتي، ثواني...' }, { quoted: m });
+      const jid = m.key.remoteJid;
+      if (m.key.fromMe || !m.message || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
+      const say = (text, v) => sock.sendMessage(jid, { text }, { quoted: m });
+      let text = m.message.conversation || m.message.extendedTextMessage?.text;
+      let voice = false;
+      try {
+        if (!text && m.message.audioMessage) {
+          voice = true;
+          await sock.sendPresenceUpdate('recording', jid);
+          const buf = await downloadMediaMessage(m, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+          text = await transcribe(buf, (m.message.audioMessage.mimetype || 'audio/ogg').split(';')[0]);
+          if (!text || text.includes('[فاضي]')) { await say('مسمعتش كلام واضح في الرسالة، ابعتها تاني.'); continue; }
+        }
+        if (!text) continue;
+        const reply = async (t) => {
+          if (voice) { try { const ogg = await speak(t); await sock.sendMessage(jid, { audio: ogg, mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted: m }); return; } catch (e) { console.error('tts', e.message); } }
+          await say(t);
+        };
+        // site dialogue
+        const fl = flows.get(jid);
+        if (fl && /^(الغاء|إلغاء|الغي|cancel)$/i.test(text.trim())) { flows.delete(jid); await reply('تمام، لغيت إنشاء الموقع.'); continue; }
+        const sm = !fl && text.match(SITE_RE);
+        if (sm || fl) {
+          let f = fl;
+          if (!f) { f = { step: 0, data: [], intro: (sm[2] || '').trim() }; flows.set(jid, f); await reply('حلو! هسألك كام سؤال سريع قبل ما أبني الموقع (ممكن تقول "تخطي" لأي سؤال، أو "الغاء").\n' + QS[0]); continue; }
+          f.data.push(/^(تخطي|skip)$/i.test(text.trim()) ? '' : text.trim()); f.step++;
+          if (f.step < QS.length) { await reply(QS[f.step]); continue; }
+          flows.delete(jid);
+          await reply('تمام، بعمل الموقع دلوقتي، ثواني...');
+          const desc = `${f.intro ? 'الفكرة: ' + f.intro + '\n' : ''}اسم الموقع/النشاط: ${f.data[0] || 'اختار اسم مناسب'}\nالشكل والألوان: ${f.data[1] || 'اختار شكل عصري'}\nالمحتوى والأقسام: ${f.data[2] || 'اختار أقسام مناسبة'}`;
           const url = await buildSite(desc);
-          await sock.sendMessage(m.key.remoteJid, { text: 'الموقع جاهز: ' + url }, { quoted: m });
-        } catch (e) { console.error('site', e.message); await sock.sendMessage(m.key.remoteJid, { text: 'معلش معرفتش أعمل الموقع دلوقتي، جرب تاني.' }, { quoted: m }); }
-        continue;
-      }
-      try { await sock.sendPresenceUpdate('composing', m.key.remoteJid); await sock.sendMessage(m.key.remoteJid, { text: await ask(m.key.remoteJid, text) }, { quoted: m }); }
-      catch (e) { console.error('reply', e.message); }
+          await say('الموقع جاهز: ' + url);
+          continue;
+        }
+        await sock.sendPresenceUpdate(voice ? 'recording' : 'composing', jid);
+        await reply(await ask(jid, text, voice));
+      } catch (e) { console.error('handler', e.message); try { await say('معلش حصلت مشكلة، جرب تاني.'); } catch {} }
     }
   });
 }
