@@ -56,11 +56,12 @@ async function buildSite(desc) {
 }
 
 // ---- WhatsApp
-let lastQR = null, status = 'starting', pairCode = null;
+let curSock = null, lastQR = null, status = 'starting', pairCode = null;
 async function start() {
   const { state, saveCreds } = SUPABASE_URL ? await useDbAuth() : await useMultiFileAuthState('./auth');
   const { version } = await fetchLatestBaileysVersion();
   const sock = makeWASocket({ version, auth: state, logger, printQRInTerminal: false, browser: ['Ubuntu', 'Chrome', '22.0'], markOnlineOnConnect: false });
+  curSock = sock;
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) { lastQR = qr; status = 'waiting_for_scan';
@@ -97,6 +98,10 @@ async function start() {
 
 http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
+  if (u.pathname === '/pair' && u.searchParams.get('t') === ADMIN_TOKEN) {
+    try { const ph = (u.searchParams.get('phone') || '').replace(/\D/g, ''); if (!curSock || curSock.authState.creds.registered) throw new Error('not in pairing state: ' + status); res.end(await curSock.requestPairingCode(ph)); }
+    catch (e) { res.statusCode = 500; res.end('error: ' + e.message); }
+    return; }
   if (u.pathname === '/qr' && u.searchParams.get('t') === ADMIN_TOKEN) {
     if (!lastQR) { res.end(`status: ${status}${pairCode ? ' pair code: ' + pairCode : ''}`); return; }
     res.setHeader('Content-Type', 'image/png'); res.end(await QRCode.toBuffer(lastQR, { scale: 8 })); return; }
