@@ -315,8 +315,55 @@ async function start() {
   });
 }
 
+
+// ---- OTP API for the app's phone sign-in (shared-secret protected)
+const OTP_SECRET = process.env.OTP_SECRET || '';
+const otpUrl = (id) => `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents/otp/${id}`;
+const otpId = (phone) => crypto.createHash('sha256').update('id:' + phone).digest('hex').slice(0, 40);
+const otpHash = (phone, code) => crypto.createHash('sha256').update(`${phone}:${code}:${OTP_SECRET}`).digest('hex');
+async function otpGet(phone) { const r = await fetch(otpUrl(otpId(phone)), { headers: { Authorization: 'Bearer ' + await fbToken() } }); if (r.status === 404) return null; const j = await r.json(); const v = j?.fields?.v?.stringValue; return v ? JSON.parse(v) : null; }
+async function otpSet(phone, o) { const r = await fetch(otpUrl(otpId(phone)), { method: 'PATCH', headers: { Authorization: 'Bearer ' + await fbToken(), 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: { v: { stringValue: JSON.stringify(o) } } }) }); if (!r.ok) throw new Error('otpSet ' + r.status); }
+async function otpDel(phone) { await fetch(otpUrl(otpId(phone)), { method: 'DELETE', headers: { Authorization: 'Bearer ' + await fbToken() } }); }
+const OTP_TTL = 600000, OTP_COOLDOWN = 60000, OTP_MAX_ATTEMPTS = 5;
+async function readBody(req) { let b = ''; for await (const c of req) { b += c; if (b.length > 4096) break; } try { return JSON.parse(b || '{}'); } catch { return {}; } }
+const jsonOut = (res, code, o) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(o)); };
+async function otpApi(req, res, path) {
+  const key = String(req.headers['x-api-key'] || '');
+  const a = Buffer.from(key), b = Buffer.from(OTP_SECRET);
+  if (!OTP_SECRET || a.length !== b.length || !crypto.timingSafeEqual(a, b)) return jsonOut(res, 401, { ok: false, error: 'unauthorized' });
+  if (req.method !== 'POST') return jsonOut(res, 405, { ok: false, error: 'method_not_allowed' });
+  if (!SA) return jsonOut(res, 503, { ok: false, error: 'storage_unavailable' });
+  const body = await readBody(req);
+  const phone = '+' + String(body.phone || '').replace(/\D/g, '');
+  if (!/^\+\d{8,15}$/.test(phone)) return jsonOut(res, 400, { ok: false, error: 'invalid_phone' });
+  try {
+    const now = Date.now(); const cur = await otpGet(phone);
+    if (path === '/otp/send') {
+      if (cur && now - cur.sentAt < OTP_COOLDOWN) return jsonOut(res, 429, { ok: false, error: 'cooldown', retry_after: Math.ceil((OTP_COOLDOWN - (now - cur.sentAt)) / 1000) });
+      if (!curSock || status !== 'connected') return jsonOut(res, 503, { ok: false, error: 'bot_not_connected' });
+      const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+      const jid = phone.slice(1) + '@s.whatsapp.net';
+      try { const ex = await curSock.onWhatsApp(jid); if (!ex?.[0]?.exists) return jsonOut(res, 422, { ok: false, error: 'not_on_whatsapp' }); } catch {}
+      await curSock.sendMessage(jid, { text: `رمز التحقق الخاص بك في تطبيق OmniLens هو: ${code}\nالرمز صالح لمدة 10 دقائق. لا تشاركه مع أي شخص.` });
+      await otpSet(phone, { h: otpHash(phone, code), exp: now + OTP_TTL, attempts: 0, sentAt: now });
+      return jsonOut(res, 200, { ok: true, expires_in: OTP_TTL / 1000, resend_after: OTP_COOLDOWN / 1000 });
+    }
+    if (path === '/otp/verify') {
+      const code = String(body.code || '').replace(/\D/g, '');
+      if (!cur) return jsonOut(res, 200, { ok: false, error: 'no_code' });
+      if (now > cur.exp) { await otpDel(phone); return jsonOut(res, 200, { ok: false, error: 'expired' }); }
+      if (cur.attempts >= OTP_MAX_ATTEMPTS) return jsonOut(res, 200, { ok: false, error: 'too_many_attempts', attempts_left: 0 });
+      const good = code.length === 6 && crypto.timingSafeEqual(Buffer.from(otpHash(phone, code)), Buffer.from(cur.h));
+      if (good) { await otpDel(phone); return jsonOut(res, 200, { ok: true }); }
+      cur.attempts++; await otpSet(phone, cur);
+      return jsonOut(res, 200, { ok: false, error: cur.attempts >= OTP_MAX_ATTEMPTS ? 'too_many_attempts' : 'invalid', attempts_left: Math.max(0, OTP_MAX_ATTEMPTS - cur.attempts) });
+    }
+    return jsonOut(res, 404, { ok: false, error: 'not_found' });
+  } catch (e) { console.error('otp', e.message); return jsonOut(res, 502, { ok: false, error: 'send_failed' }); }
+}
 http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
+  if (u.pathname.startsWith('/otp/')) return otpApi(req, res, u.pathname);
   if (u.pathname === '/pair' && u.searchParams.get('t') === ADMIN_TOKEN) {
     try { const ph = (u.searchParams.get('phone') || '').replace(/\D/g, ''); if (!curSock || curSock.authState.creds.registered) throw new Error('not in pairing state: ' + status); res.end(await curSock.requestPairingCode(ph)); }
     catch (e) { res.statusCode = 500; res.end('error: ' + e.message); }
