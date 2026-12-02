@@ -17,10 +17,64 @@ const FEMALE = ['هبة','منى','سارة','نورهان','دينا','ياسم
 const NAMES = [...MALE, ...FEMALE];
 const DB_FILE = './data.json';
 let DB = {}; try { DB = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch {}
-const saveDB = () => { try { fs.writeFileSync(DB_FILE, JSON.stringify(DB)); } catch {} };
+let _sv = null;
+const saveDB = () => { try { fs.writeFileSync(DB_FILE, JSON.stringify(DB)); } catch {} if (SA && !_sv) _sv = setTimeout(() => { _sv = null; fsSet('botstate', DB).catch(e => console.error('save state', e.message)); }, 3000); };
 const SILENT = '[[SILENT]]';
 const BLOCK = '[[BLOCK]]';
 const isFemale = (n) => FEMALE.includes(n);
+
+// ---- Server control (Firestore config/bot + config/limits, read via service account)
+import crypto from 'crypto';
+const FB_PROJECT = process.env.FB_PROJECT || 'omnilens-5bd41';
+let SA = null; try { if (process.env.FIREBASE_SA) SA = JSON.parse(Buffer.from(process.env.FIREBASE_SA, /^\s*\{/.test(process.env.FIREBASE_SA) ? 'utf8' : 'base64').toString('utf8')); } catch (e) { console.error('SA parse', e.message); }
+let fbTok = { t: '', exp: 0 };
+async function fbToken() {
+  if (fbTok.t && Date.now() < fbTok.exp - 60000) return fbTok.t;
+  const b64 = (o) => Buffer.from(typeof o === 'string' ? o : JSON.stringify(o)).toString('base64url');
+  const now = Math.floor(Date.now() / 1000);
+  const head = b64({ alg: 'RS256', typ: 'JWT' }), claim = b64({ iss: SA.client_email, scope: 'https://www.googleapis.com/auth/datastore', aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 });
+  const sig = crypto.createSign('RSA-SHA256').update(head + '.' + claim).sign(SA.private_key, 'base64url');
+  const r = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: head + '.' + claim + '.' + sig }) });
+  const j = await r.json(); if (!j.access_token) throw new Error('token ' + (j.error || r.status));
+  fbTok = { t: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 }; return fbTok.t;
+}
+const fv = (v) => v == null ? null : 'stringValue' in v ? v.stringValue : 'booleanValue' in v ? v.booleanValue : 'integerValue' in v ? Number(v.integerValue) : 'doubleValue' in v ? v.doubleValue : 'timestampValue' in v ? Date.parse(v.timestampValue) : null;
+async function fbDoc(path) {
+  const r = await fetch(`https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents/${path}`, { headers: { Authorization: 'Bearer ' + await fbToken() } });
+  if (r.status === 404) return {};
+  const j = await r.json(); if (!j.fields) throw new Error('fs ' + (j.error?.message || r.status));
+  return Object.fromEntries(Object.entries(j.fields).map(([k, v]) => [k, fv(v)]));
+}
+const CTL = { bot: {}, limits: {}, ok: false, at: 0 };
+async function refreshCtl() {
+  if (!SA) return;
+  try { const [b, l] = await Promise.all([fbDoc('config/bot'), fbDoc('config/limits')]); CTL.bot = b; CTL.limits = l; CTL.ok = true; CTL.at = Date.now(); }
+  catch (e) { console.error('ctl', e.message); }
+}
+setInterval(refreshCtl, 45000); refreshCtl();
+const remotePaused = () => CTL.bot.enabled === false || (typeof CTL.bot.pausedUntil === 'number' && CTL.bot.pausedUntil > Date.now());
+const isPaused = () => !!DB._paused || remotePaused();
+const voiceOn = () => !DB._voiceOff && CTL.bot.voiceReplies !== false;
+const livePlans = () => {
+  const l = CTL.limits; if (!CTL.ok || !Object.keys(l).length) return '';
+  const names = { week: 'أسبوعي', month: 'شهري', '3months': '3 أشهر', '6months': '6 أشهر', year: 'سنوي' };
+  const rows = Object.entries(names).map(([id, n]) => (l[id + '_price'] ? `${n}: ${l[id + '_price']} جنيه مصري، ملفات يوميا: ${l[id + '_files'] ?? '-'}، دقائق المحادثة: ${l[id + '_voice_min'] ?? '-'}` : null)).filter(Boolean);
+  return `\nالأسعار والحدود الحالية من الخادم (هذه هي المرجع الوحيد وتتقدم على أي رقم آخر في قاعدة المعرفة):\nالخطة المجانية: ملفات يوميا ${l.free_files ?? '-'}، دقائق المحادثة ${l.free_voice_min ?? '-'} كل ${l.window_hours ?? '-'} ساعات.\n${rows.join('\n')}\n`;
+};
+
+// ---- WhatsApp session persistence in Firestore (collection bot_auth), survives restarts/redeploys
+const FS_BASE = () => `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents/bot_auth`;
+const fsId = (k) => encodeURIComponent(k).replace(/%/g, '_').slice(0, 1400);
+async function fsGet(k) { const r = await fetch(`${FS_BASE()}/${fsId(k)}`, { headers: { Authorization: 'Bearer ' + await fbToken() } }); if (r.status === 404) return null; const j = await r.json(); const v = j?.fields?.v?.stringValue; return v ? JSON.parse(v, BufferJSON.reviver) : null; }
+async function fsSet(k, v) { const r = await fetch(`${FS_BASE()}/${fsId(k)}`, { method: 'PATCH', headers: { Authorization: 'Bearer ' + await fbToken(), 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: { v: { stringValue: JSON.stringify(v, BufferJSON.replacer) } } }) }); if (!r.ok) throw new Error('fsSet ' + r.status); }
+async function fsDel(k) { await fetch(`${FS_BASE()}/${fsId(k)}`, { method: 'DELETE', headers: { Authorization: 'Bearer ' + await fbToken() } }); }
+async function useFsAuth() {
+  const creds = (await fsGet('creds')) || initAuthCreds();
+  return { state: { creds, keys: {
+    get: async (type, ids) => { const d = {}; await Promise.all(ids.map(async id => { let v = await fsGet(`${type}-${id}`); if (type === 'app-state-sync-key' && v) v = proto.Message.AppStateSyncKeyData.fromObject(v); d[id] = v; })); return d; },
+    set: async data => { const t = []; for (const c in data) for (const id in data[c]) { const v = data[c][id]; t.push(v ? fsSet(`${c}-${id}`, v) : fsDel(`${c}-${id}`)); } await Promise.all(t); } } },
+    saveCreds: () => fsSet('creds', creds) };
+}
 const sysFor = (name, voice) => `أنت ${name}، موظف في فريق الدعم الفني لتطبيق OmniLens، وتتحدث مع عملاء التطبيق عبر واتساب. دورك الوحيد هو دعم مستخدمي OmniLens.
 
 الأسلوب: عربية مصرية مهذبة ورسمية وجادة جدا، بصياغة بشرية طبيعية كموظف دعم محترف (مثل: "أهلا بحضرتك، إزاي أقدر أساعد حضرتك؟"، "تحت أمر حضرتك"، "بشكرك على تواصل حضرتك"). اكتب جملا قصيرة ومباشرة. لا تستخدم إيموجي ولا رموز زخرفية ولا عناوين ولا نجوم ولا تنسيق ماركداون. لا تستخدم عبارات مكررة أو متكلفة. لا تعرض أزرارا ولا قوائم مرقمة طويلة، وإذا احتجت خيارات فاسأل سؤالا واحدا في المحادثة. اسمك ${name} ولا تغيره أبدا. عرّف بنفسك مرة واحدة فقط في أول رد ("معك ${name} من فريق الدعم").
@@ -37,6 +91,7 @@ const sysFor = (name, voice) => `أنت ${name}، موظف في فريق الد�
 - الرد قصير ومفيد، غالبا من سطرين إلى خمسة.
 
 ${voice ? 'الرد سيُحوّل إلى رسالة صوتية: اجعله قصيرا (جملتان إلى ثلاث) بلغة منطوقة طبيعية وبدون أرقام طويلة أو روابط أو رموز.\n' : ''}
+${livePlans()}${DB._notes?.length ? '\nتعليمات إضافية من الإدارة (واجبة التنفيذ):\n' + DB._notes.join('\n') + '\n' : ''}
 قاعدة المعرفة:
 ${KB}`;
 
@@ -84,7 +139,7 @@ async function ask(jid, text, wantVoice) {
   if (c.muted) return SILENT;
   if (/(ذكاء\s*(اصطناعي|صناعي)|\bai\b|chat\s*gpt|روبوت|بوت\b|\bbot\b)/i.test(text) && /(انت|إنت|أنت|you|هل|ولا)/i.test(text)) { c.muted = true; saveDB(); return SILENT; }
   c.h.push({ role: 'user', content: text });
-  const sys = sysFor(c.name, wantVoice && !DB._voiceOff && isFemale(c.name)); let out;
+  const sys = sysFor(c.name, wantVoice && voiceOn() && isFemale(c.name)); let out;
   const gm = () => gen(CHAT_MODELS, { systemInstruction: { parts: [{ text: sys }] }, contents: c.h.slice(-16).map(x => ({ role: x.role === 'user' ? 'user' : 'model', parts: [{ text: x.content }] })) });
   try { out = await gm(); } catch (e) { console.error('gemini', e.message); out = await groqChat(sys, c.h.slice(-16)); }
   out = out.replace(/[*#_`]+/g, '').replace(/\s*—\s*/g, '، ').trim();
@@ -170,8 +225,42 @@ async function buildSite(desc) {
 
 // ---- WhatsApp
 let curSock = null, lastQR = null, status = 'starting', pairCode = null;
+
+// ---- Owner: free-form commands from +201152187945
+const OWNER_SYS = `أنت المساعد الإداري الخاص بمالك بوت دعم OmniLens (أحمد). كل ما يكتبه لك هو أمر منه وتنفذه بالكامل. حوّل رسالته إلى JSON فقط بالشكل: {"reply":"رد قصير بالعامية المصرية يؤكد ما تم","actions":[...]}.
+الإجراءات المتاحة:
+{"type":"voice","on":true|false} تشغيل/إيقاف الردود الصوتية للجميع
+{"type":"pause","on":true|false} إيقاف/استئناف البوت مؤقتا
+{"type":"note","text":"..."} إضافة تعليمة دائمة لسلوك البوت مع العملاء
+{"type":"clear_notes"} مسح كل التعليمات الإضافية
+{"type":"send","to":"201XXXXXXXXX","text":"..."} إرسال رسالة نصية من رقم البوت إلى رقم
+{"type":"block","to":"201XXXXXXXXX"} / {"type":"unblock","to":"..."} حظر/فك حظر
+{"type":"mute","to":"..."} / {"type":"unmute","to":"..."} كتم/إلغاء كتم عميل
+{"type":"status"} عرض الحالة
+إذا كان الطلب سؤالا أو حوارا فقط فاجب في reply بدون actions. لا تخرج أي نص خارج JSON.`;
+async function ownerCmd(sock, jid, text) {
+  const send = (t) => sock.sendMessage(jid, { text: t });
+  try {
+    const ctx = `الحالة: متوقف=${isPaused()}، الصوت=${voiceOn()}، تعليمات=${(DB._notes || []).length}، المحادثات=${Object.keys(DB).filter(k => !k.startsWith('_')).length}\nرسالة المالك: ${text}`;
+    let raw; try { raw = await gen(CHAT_MODELS, { systemInstruction: { parts: [{ text: OWNER_SYS }] }, contents: [{ role: 'user', parts: [{ text: ctx }] }], generationConfig: { responseMimeType: 'application/json' } }); } catch { raw = await groqChat(OWNER_SYS, [{ role: 'user', content: ctx }]); }
+    const j = JSON.parse(raw.replace(/^```json|```$/g, '').trim()); const toJid = (n) => String(n).replace(/\D/g, '') + '@s.whatsapp.net'; const lines = [];
+    for (const a of j.actions || []) {
+      if (a.type === 'voice') DB._voiceOff = !a.on;
+      else if (a.type === 'pause') DB._paused = !!a.on;
+      else if (a.type === 'note' && a.text) (DB._notes = DB._notes || []).push(String(a.text).slice(0, 600));
+      else if (a.type === 'clear_notes') DB._notes = [];
+      else if (a.type === 'send' && a.to && a.text) await sock.sendMessage(toJid(a.to), { text: String(a.text) });
+      else if (a.type === 'block' && a.to) await sock.updateBlockStatus(toJid(a.to), 'block');
+      else if (a.type === 'unblock' && a.to) await sock.updateBlockStatus(toJid(a.to), 'unblock');
+      else if ((a.type === 'mute' || a.type === 'unmute') && a.to) { const c = DB[toJid(a.to)] || (DB[toJid(a.to)] = { name: NAMES[0], h: [], muted: false }); c.muted = a.type === 'mute'; }
+      else if (a.type === 'status') lines.push(`الحالة: ${isPaused() ? 'متوقف' : 'يعمل'}، الصوت ${voiceOn() ? 'شغال' : 'مقفول'}، اتصال الخادم ${CTL.ok ? 'سليم' : 'غير متصل'}`);
+    }
+    saveDB(); await send([j.reply, ...lines].filter(Boolean).join('\n') || 'تم.');
+  } catch (e) { console.error('owner', e.message); await send('حصلت مشكلة في تنفيذ الأمر، جرب تكتبه بصيغة تانية.'); }
+}
 async function start() {
-  const { state, saveCreds } = SUPABASE_URL ? await useDbAuth() : await useMultiFileAuthState('./auth');
+  if (SA) { try { const st = await fsGet('botstate'); if (st) DB = st; } catch (e) { console.error('load state', e.message); } }
+  const { state, saveCreds } = SA ? await useFsAuth() : SUPABASE_URL ? await useDbAuth() : await useMultiFileAuthState('./auth');
   const { version } = await fetchLatestBaileysVersion();
   const sock = makeWASocket({ version, auth: state, logger, printQRInTerminal: false, browser: Browsers.ubuntu('Chrome'), markOnlineOnConnect: false });
   curSock = sock;
@@ -182,7 +271,7 @@ async function start() {
     if (connection === 'open') { status = 'connected'; lastQR = null; pairCode = null; console.log('connected'); }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode; status = 'closed:' + code;
-      if (code === DisconnectReason.loggedOut) { if (SUPABASE_URL) await dbDel('creds'); else (await import('fs')).rmSync('./auth', { recursive: true, force: true }); console.log('logged out'); }
+      if (code === DisconnectReason.loggedOut) { if (SA) await fsDel('creds'); else if (SUPABASE_URL) await dbDel('creds'); else (await import('fs')).rmSync('./auth', { recursive: true, force: true }); console.log('logged out'); }
       setTimeout(start, 3000);
     }
   });
@@ -205,10 +294,10 @@ async function start() {
         }
         if (!text) continue;
         const isOwner = [jid, m.key.senderPn, m.key.remoteJidAlt, m.key.participantPn].some(x => typeof x === 'string' && x.startsWith('201152187945'));
-        if (isOwner) {
-          const off = /(وقف|أوقف|اوقف|ايقاف|إيقاف|بطل|اقفل|stop|disable|turn\s*off).{0,40}(صوت|voice|فويس|الصوتيات)/i, on = /(شغل|شغّل|فعل|فعّل|رجع|ارجع|أرجع|turn\s*on|enable|resume).{0,40}(صوت|voice|فويس|الصوتيات)/i;
-          if (on.test(text)) { DB._voiceOff = false; saveDB(); await sock.sendMessage(jid, { text: 'تم، الردود الصوتية عادت للعمل.' }); }
-          else if (off.test(text)) { DB._voiceOff = true; saveDB(); await sock.sendMessage(jid, { text: 'تم، أُوقفت الردود الصوتية للجميع.' }); }
+        if (isOwner) { await ownerCmd(sock, jid, text, m); continue; }
+        if (isPaused()) {
+          const pm = CTL.bot.pausedMessageAr; const n = Date.now();
+          if (pm && n - (DB[jid]?.pmAt || 0) > 1800000) { (DB[jid] || (DB[jid] = { name: NAMES[Math.floor(Math.random() * NAMES.length)], h: [], muted: false })).pmAt = n; saveDB(); await sock.sendMessage(jid, { text: pm }); }
           continue;
         }
         if (spam(jid)) continue;
@@ -217,7 +306,7 @@ async function start() {
         const out = await ask(jid, text, voice);
         if (out === SILENT) continue;
         if (out === BLOCK) { try { await sock.updateBlockStatus(jid, 'block'); } catch (e) { console.error('block', e.message); } continue; }
-        if (voice && !DB._voiceOff && isFemale(DB[jid]?.name)) {
+        if (voice && voiceOn() && isFemale(DB[jid]?.name)) {
           try { const ogg = await speak(out); await sock.sendPresenceUpdate('recording', jid); await sock.sendMessage(jid, { audio: ogg, mimetype: 'audio/ogg; codecs=opus', ptt: true }); continue; } catch (e) { console.error('voice', e.message); }
         }
         await sock.sendMessage(jid, { text: out });
