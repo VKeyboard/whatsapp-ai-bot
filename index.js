@@ -12,8 +12,8 @@ const logger = pino({ level: 'warn' });
 const FB_PROJECT = process.env.FB_PROJECT || 'omnilens-5bd41';
 let SA = null; try { if (process.env.FIREBASE_SA) SA = JSON.parse(Buffer.from(process.env.FIREBASE_SA, /^\s*\{/.test(process.env.FIREBASE_SA) ? 'utf8' : 'base64').toString('utf8')); } catch (e) { console.error('SA parse', e.message); }
 let fbTok = { t: '', exp: 0 };
-async function fbToken() {
-  if (fbTok.t && Date.now() < fbTok.exp - 60000) return fbTok.t;
+async function fbToken(force) {
+  if (!force && fbTok.t && Date.now() < fbTok.exp - 60000) return fbTok.t;
   const b64 = (o) => Buffer.from(typeof o === 'string' ? o : JSON.stringify(o)).toString('base64url');
   const now = Math.floor(Date.now() / 1000);
   const head = b64({ alg: 'RS256', typ: 'JWT' }), claim = b64({ iss: SA.client_email, scope: 'https://www.googleapis.com/auth/datastore', aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 });
@@ -76,6 +76,7 @@ const otpHash = (phone, code) => crypto.createHash('sha256').update(`${phone}:${
 async function otpGet(phone) { const r = await fetch(otpUrl(otpId(phone)), { headers: { Authorization: 'Bearer ' + await fbToken() } }); if (r.status === 404) return null; const j = await r.json(); const v = j?.fields?.v?.stringValue; return v ? JSON.parse(v) : null; }
 async function otpSet(phone, o) { const r = await fetch(otpUrl(otpId(phone)), { method: 'PATCH', headers: { Authorization: 'Bearer ' + await fbToken(), 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: { v: { stringValue: JSON.stringify(o) } } }) }); if (!r.ok) throw new Error('otpSet ' + r.status); }
 async function otpDel(phone) { await fetch(otpUrl(otpId(phone)), { method: 'DELETE', headers: { Authorization: 'Bearer ' + await fbToken() } }); }
+const sentMem = new Map(), knownWa = new Set();
 const OTP_TTL = 600000, OTP_COOLDOWN = 60000, OTP_MAX_ATTEMPTS = 5;
 async function readBody(req) { let b = ''; for await (const c of req) { b += c; if (b.length > 4096) break; } try { return JSON.parse(b || '{}'); } catch { return {}; } }
 const jsonOut = (res, code, o) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(o)); };
@@ -89,17 +90,35 @@ async function otpApi(req, res, path) {
   const phone = '+' + String(body.phone || '').replace(/\D/g, '');
   if (!/^\+\d{8,15}$/.test(phone)) return jsonOut(res, 400, { ok: false, error: 'invalid_phone' });
   try {
-    const now = Date.now(); const cur = await otpGet(phone);
+    const now = Date.now();
     if (path === '/otp/send') {
-      if (cur && now - cur.sentAt < OTP_COOLDOWN) return jsonOut(res, 429, { ok: false, error: 'cooldown', retry_after: Math.ceil((OTP_COOLDOWN - (now - cur.sentAt)) / 1000) });
       if (!curSock || status !== 'connected') return jsonOut(res, 503, { ok: false, error: 'bot_not_connected' });
-      const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
       const jid = phone.slice(1) + '@s.whatsapp.net';
-      try { const ex = await curSock.onWhatsApp(jid); if (!ex?.[0]?.exists) return jsonOut(res, 422, { ok: false, error: 'not_on_whatsapp' }); } catch {}
-      await curSock.sendMessage(jid, { text: `رمز التحقق الخاص بك في تطبيق OmniLens هو: ${code}\nالرمز صالح لمدة 10 دقائق. لا تشاركه مع أي شخص.` });
-      await otpSet(phone, { h: otpHash(phone, code), exp: now + OTP_TTL, attempts: 0, sentAt: now });
+      // cooldown from memory first (no Firestore round trip), then Firestore check in parallel with the WhatsApp lookup
+      const lastMem = sentMem.get(phone) || 0;
+      if (now - lastMem < OTP_COOLDOWN) return jsonOut(res, 429, { ok: false, error: 'cooldown', retry_after: Math.ceil((OTP_COOLDOWN - (now - lastMem)) / 1000) });
+      const [cur, exists] = await Promise.all([
+        otpGet(phone),
+        knownWa.has(phone) ? true : curSock.onWhatsApp(jid).then(r => !!r?.[0]?.exists).catch(() => true),
+      ]);
+      if (cur && now - cur.sentAt < OTP_COOLDOWN) return jsonOut(res, 429, { ok: false, error: 'cooldown', retry_after: Math.ceil((OTP_COOLDOWN - (now - cur.sentAt)) / 1000) });
+      if (!exists) return jsonOut(res, 422, { ok: false, error: 'not_on_whatsapp' });
+      knownWa.add(phone);
+      const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+      sentMem.set(phone, now);
+      // send the code and store its hash at the same time
+      const [sent, stored] = await Promise.allSettled([
+        curSock.sendMessage(jid, { text: `رمز التحقق الخاص بك في تطبيق OmniLens هو: ${code}\nالرمز صالح لمدة 10 دقائق. لا تشاركه مع أي شخص.` }),
+        otpSet(phone, { h: otpHash(phone, code), exp: now + OTP_TTL, attempts: 0, sentAt: now }),
+      ]);
+      if (sent.status === 'rejected' || stored.status === 'rejected') {
+        sentMem.delete(phone); otpDel(phone).catch(() => {});
+        console.error('otp send', sent.reason?.message || stored.reason?.message);
+        return jsonOut(res, 502, { ok: false, error: 'send_failed' });
+      }
       return jsonOut(res, 200, { ok: true, expires_in: OTP_TTL / 1000, resend_after: OTP_COOLDOWN / 1000 });
     }
+    const cur = await otpGet(phone);
     if (path === '/otp/verify') {
       const code = String(body.code || '').replace(/\D/g, '');
       if (!cur) return jsonOut(res, 200, { ok: false, error: 'no_code' });
@@ -113,6 +132,8 @@ async function otpApi(req, res, path) {
     return jsonOut(res, 404, { ok: false, error: 'not_found' });
   } catch (e) { console.error('otp', e.message); return jsonOut(res, 502, { ok: false, error: 'send_failed' }); }
 }
+// keep the Google access token warm so the first code of the hour does not pay for a token fetch
+if (SA) { fbToken().catch(() => {}); setInterval(() => fbToken(true).catch(() => {}), 40 * 60000); }
 http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   if (u.pathname.startsWith('/otp/')) return otpApi(req, res, u.pathname);
