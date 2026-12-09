@@ -20,6 +20,7 @@ const PAIR_NOW = process.env.PAIR_NOW !== '0';
 const PORT = process.env.PORT || 3000;
 const logger = pino({ level: 'warn' });
 const FB_PROJECT = process.env.FB_PROJECT || 'omnilens-5bd41';
+const CALL_URL = process.env.CALL_URL || (process.env.RENDER_EXTERNAL_URL || 'https://whatsapp-ai-bot-ny9e.onrender.com') + '/call';
 const AI_ON = !!GEMINI_KEY;
 const brain = AI_ON ? new Brain({ key: GEMINI_KEY, model: MODEL, logger }) : null;
 let SA = null; try { if (process.env.FIREBASE_SA) SA = JSON.parse(Buffer.from(process.env.FIREBASE_SA, /^\s*\{/.test(process.env.FIREBASE_SA) ? 'utf8' : 'base64').toString('utf8')); } catch (e) { console.error('SA parse', e.message); }
@@ -74,7 +75,7 @@ async function start() {
   curSock = sock;
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('messages.upsert', (ev) => { onMessages(ev, sock).catch(e => console.error('upsert', e.message)); });
-  sock.ev.on('call', (ev) => { try { console.log('call ev ' + JSON.stringify(ev).slice(0, 400)); } catch {} });
+  sock.ev.on('call', (ev) => { try { console.log('call ev ' + JSON.stringify(ev).slice(0, 400)); const c = (ev && ev[0]) || {}; if (c.status === 'offer' && c.from) sock.sendMessage(c.from, { text: 'وصلتني مكالمتك. مكالمات واتساب نفسها مش بتوصل صوتي، بس افتح اللينك ده وهنتكلم فورًا:\n' + CALL_URL }).catch(() => {}); } catch {} });
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) { lastQR = qr; status = 'waiting_for_scan';
       if (PAIR_PHONE && !state.creds.registered && !pairCode) { try { pairCode = await sock.requestPairingCode(PAIR_PHONE); status = 'waiting_for_pair_code'; } catch (e) { console.error('pair', e.message); } }
@@ -133,6 +134,10 @@ async function handleMessage(m, sock) {
   if (t && /(رد عليا بالصوت|رد بالصوت|بالصوت|voice reply)/.test(t) && t.length < 30) {
     brain.setMode(jid, 'voice');
     await send({ text: 'تمام، هرد عليك بصوت من دلوقتي. لو عايز نص اكتب "رد بالكتابة".' });
+    return;
+  }
+  if (t && /(اتصل بيا|اتصل بي|اتصل عليا|كلمني|كلمنى|مكالمة|مكالمه|call me|ring me|voice call)/i.test(t) && t.length < 60) {
+    await send({ text: `مكالمة واتساب نفسها مش بتشتغل عندي، بس الكلام الصوتي الحقيقي بيشتغل من اللينك ده (افتحه واتكلم عادي):\n${CALL_URL}` });
     return;
   }
   if (t && /(رد بالكتابة|رد عليا بالكتابة|بالكتابة|text reply)/.test(t) && t.length < 30) {
@@ -356,7 +361,7 @@ async function startSecond() {
   secondSock = sock;
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('messages.upsert', (ev) => { onMessages(ev, sock).catch(e => console.error('upsert2', e.message)); });
-  sock.ev.on('call', (ev) => { try { console.log('call ev ' + JSON.stringify(ev).slice(0, 400)); } catch {} });
+  sock.ev.on('call', (ev) => { try { console.log('call ev ' + JSON.stringify(ev).slice(0, 400)); const c = (ev && ev[0]) || {}; if (c.status === 'offer' && c.from) sock.sendMessage(c.from, { text: 'وصلتني مكالمتك. مكالمات واتساب نفسها مش بتوصل صوتي، بس افتح اللينك ده وهنتكلم فورًا:\n' + CALL_URL }).catch(() => {}); } catch {} });
   let asked = false;
   const ask = async () => {
     if (!PAIR_NOW || asked || state.creds.registered || secondStatus === 'connected') return;
