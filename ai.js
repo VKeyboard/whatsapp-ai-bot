@@ -7,6 +7,7 @@ export class Brain {
   constructor({ key, model, logger = console } = {}) {
     this.key = key; this.model = model; this.log = logger;
     this.users = new Map();
+    this.queues = new Map();
     setInterval(() => this.sweep(), 60000).unref?.();
   }
 
@@ -34,8 +35,16 @@ export class Brain {
     }
   }
 
+  // one turn at a time per person: a second message queues instead of cancelling the first
+  ask(jid, opts) {
+    const prev = this.queues.get(jid) || Promise.resolve();
+    const run = prev.then(() => this._ask(jid, opts), () => this._ask(jid, opts));
+    this.queues.set(jid, run.then(() => {}, () => {}));
+    return run;
+  }
+
   // returns {text, audio, heard} ; audio is ogg/opus when voice wanted
-  async ask(jid, { text, audioBuf, ext, wantVoice }) {
+  async _ask(jid, { text, audioBuf, ext, wantVoice }) {
     const u = this.state(jid);
     const s = this.session(jid);
     let pcm = null;

@@ -106,7 +106,11 @@ async function handleMessage(m, sock) {
   if (!brain) { if (text) await send({ text: 'المساعد مش متاح دلوقتي.' }); return; }
 
   const t = norm(text);
-  try { await sock.sendPresenceUpdate('composing', jid); } catch {}
+  // seen: mark the incoming message read straight away
+  try { await sock.readMessages([m.key]); } catch (e) { console.error('read ' + e.message); }
+  const willBeVoice = brain.getMode(jid) === 'voice';
+  // presence only while a reply is really being produced: recording for a voice reply, typing for text
+  try { await sock.sendPresenceUpdate(willBeVoice ? 'recording' : 'composing', jid); } catch {}
 
   // commands
   if (t && /^(غير صوتك|غير الصوت|صوت تاني|change voice)$/.test(t)) {
@@ -140,6 +144,7 @@ async function handleMessage(m, sock) {
   }
 
   const wantVoice = brain.getMode(jid) === 'voice';
+  try { await sock.sendPresenceUpdate(wantVoice ? 'recording' : 'composing', jid); } catch {}
   let res;
   try {
     res = await brain.ask(jid, { text: audioBuf ? '' : text, audioBuf, ext: '.ogg', wantVoice });
@@ -150,6 +155,7 @@ async function handleMessage(m, sock) {
     return;
   }
   try { await sock.sendPresenceUpdate('paused', jid); } catch {}
+  if (audioMsg && m.key.id) { try { await sock.sendReceipt(jid, undefined, [m.key.id], 'played'); } catch (e) { console.error('played ' + e.message); } }
   if (res.audio && wantVoice) {
     await send({ audio: res.audio, mimetype: 'audio/ogg; codecs=opus', ptt: true });
   } else if (res.text) {
@@ -206,6 +212,12 @@ async function bridgeCall(voip, call, jid) {
   call.subscribe(player);
   const out = new PassThrough();
   player.play(voip.createAudioResource(out, { inputType: voip.StreamType.Raw }));
+  let frameBuf = Buffer.alloc(0);
+  const push = (pcm) => {
+    if (!pcm || !pcm.length) return;
+    frameBuf = Buffer.concat([frameBuf, pcm]);
+    while (frameBuf.length >= 1920) { try { out.write(frameBuf.subarray(0, 1920)); } catch (e) { console.error('write ' + e.message); } frameBuf = frameBuf.subarray(1920); }
+  };
   const stop = () => { s.onEvent = null; try { out.end(); } catch {} };
   out.on('error', (e) => console.error('out stream ' + e.message));
   player.on?.('error', (e) => console.error('player ' + e.message));
@@ -214,9 +226,9 @@ async function bridgeCall(voip, call, jid) {
   try {
     const g = await s.turn({ text: 'المستخدم اتصل بيك. قول ترحيب قصير جدا في جملة واحدة واسأله يحب يساعد في ايه.' });
     console.log('greet ok text=' + (g.text || '').slice(0, 60) + ' pcm=' + (g.audio?.length || 0));
-    if (g.audio?.length) out.write(resample24to16(g.audio));
+    if (g.audio?.length) push(resample24to16(g.audio));
   } catch (e) { console.error('greet ' + e.message); }
-  s.onEvent = ({ audio }) => { if (audio?.length) { try { out.write(resample24to16(audio)); } catch {} } };
+  s.onEvent = ({ audio }) => { if (audio?.length) push(resample24to16(audio)); };
   try {
     const recv = call.receiver.subscribe(call.peer || jid);
     recv.on('error', (e) => console.error('recv stream ' + e.message));
