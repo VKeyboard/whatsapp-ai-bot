@@ -7,6 +7,7 @@ import makeWASocket, { DisconnectReason, initAuthCreds, BufferJSON, fetchLatestB
 import { Brain } from './ai.js';
 import { MODEL, VOICES } from './live.js';
 import { resample24to16 } from './media.js';
+import { createWeb } from './web.js';
 
 process.on('uncaughtException', (e) => { console.error('UNCAUGHT ' + ((e && e.stack) || e)); });
 process.on('unhandledRejection', (e) => { console.error('UNHANDLED ' + ((e && e.stack) || e)); });
@@ -311,6 +312,11 @@ async function otpApi(req, res, path) {
 }
 // keep the Google access token warm so the first code of the hour does not pay for a token fetch
 if (SA) { fbToken().catch(() => {}); setInterval(() => fbToken(true).catch(() => {}), 40 * 60000); }
+const web = createWeb({
+  token: fbToken,
+  sendText: async (phone, text) => { if (!curSock || status !== 'connected') throw new Error('bot_offline'); await curSock.sendMessage(phone.slice(1) + '@s.whatsapp.net', { text }); },
+  isConnected: () => status === 'connected' && !!curSock,
+});
 http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   if (u.pathname.startsWith('/otp/')) return otpApi(req, res, u.pathname);
@@ -322,6 +328,7 @@ http.createServer(async (req, res) => {
     if (!lastQR) { res.end(`status: ${status}${pairCode ? ' pair code: ' + pairCode : ''}`); return; }
     res.setHeader('Content-Type', 'image/png'); res.end(await QRCode.toBuffer(lastQR, { scale: 8 })); return; }
   if (u.pathname === '/health') return jsonOut(res, 200, { status, second: secondStatus, ai: AI_ON, model: MODEL, voices: VOICES.length, voip: !!callMgr, callFailures });
+  try { if (await web.handle(req, res, u)) return; } catch (e) { console.error('web route ' + e.message); }
   res.end('ok ' + status);
 }).listen(PORT);
 start();
