@@ -45,6 +45,11 @@ async function useFsAuth(prefix = '') {
     set: async data => { const t = []; for (const c in data) for (const id in data[c]) { const v = data[c][id]; t.push(v ? fsSet(`${prefix}${c}-${id}`, v) : fsDel(`${prefix}${c}-${id}`)); } await Promise.all(t); } } },
     saveCreds: () => fsSet(prefix + 'creds', creds) };
 }
+// ---- per-user preferences (voice choice) so a choice survives restarts and redeploys
+const PU_BASE = () => `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents/bot_users`;
+async function prefGet(jid) { try { const r = await fetch(`${PU_BASE()}/${fsId(jid)}`, { headers: { Authorization: 'Bearer ' + await fbToken() } }); if (r.status === 404) return null; const j = await r.json(); const v = j?.fields?.v?.stringValue; return v ? JSON.parse(v) : null; } catch { return null; } }
+async function prefSet(jid, o) { try { await fetch(`${PU_BASE()}/${fsId(jid)}`, { method: 'PATCH', headers: { Authorization: 'Bearer ' + await fbToken(), 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: { v: { stringValue: JSON.stringify(o) } } }) }); } catch (e) { console.error('pref ' + e.message); } }
+
 // ---- fallback session storage in Supabase (table wa_auth: key text primary key, value text)
 const sb = (path, opt = {}) => fetch(`${SUPABASE_URL}/rest/v1/${path}`, { ...opt, headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json', ...(opt.headers || {}) } });
 async function dbGet(k) { const r = await sb(`wa_auth?key=eq.${encodeURIComponent(k)}&select=value`); const j = await r.json(); return j[0] ? JSON.parse(j[0].value, BufferJSON.reviver) : null; }
@@ -105,6 +110,8 @@ async function handleMessage(m, sock) {
   if (!text && !audioMsg) return;
   if (!brain) { if (text) await send({ text: 'المساعد مش متاح دلوقتي.' }); return; }
 
+  const u = brain.state(jid);
+  if (!u.loaded) { u.loaded = true; prefGet(jid).then(p => { if (p && p.voice && VOICES.includes(p.voice)) u.voice = p.voice; }).catch(() => {}); }
   const t = norm(text);
   // seen: mark the incoming message read straight away
   try { await sock.readMessages([m.key]); } catch (e) { console.error('read ' + e.message); }
@@ -113,9 +120,10 @@ async function handleMessage(m, sock) {
   try { await sock.sendPresenceUpdate(willBeVoice ? 'recording' : 'composing', jid); } catch {}
 
   // commands
-  if (t && /^(غير صوتك|غير الصوت|صوت تاني|change voice)$/.test(t)) {
+  if (t && /(غير|بدل|تغيير|عايز|ممكن)\s*(صوتك|الصوت)|صوت\s*(تاني|تانى|جديد|مختلف)|change\s+(your\s+)?voice|different\s+voice|voice\s+change/.test(t)) {
     try {
-      const { label } = await brain.setVoice(jid, null);
+      const { voice: nv, label } = await brain.setVoice(jid, null);
+      prefSet(jid, { voice: nv });
       await send({ text: `اتغير صوتي. دلوقتي اسمه ${label}.` });
     } catch (e) { await send({ text: 'مقدرتش أغير الصوت دلوقتي، جرب تاني.' }); }
     return;
