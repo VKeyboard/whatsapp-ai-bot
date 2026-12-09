@@ -252,13 +252,15 @@ async function bridgeCall(voip, call, jid) {
     while (frameBuf.length >= 1920) { if (q.length < 1000) q.push(frameBuf.subarray(0, 1920)); frameBuf = frameBuf.subarray(1920); }
   };
   tick = setInterval(() => {
+    if (!alive) { try { clearInterval(tick); } catch {} return; }
     try {
       const f = q.shift() || silence;
       out.write(f); txFrames++;
       if (txFrames % 100 === 0) console.log('tx frames=' + txFrames + ' queued=' + q.length + ' rx frames=' + rxFrames);
     } catch (e) { console.error('tx ' + e.message); }
   }, 60);
-  const stop = () => { s.onEvent = null; try { clearInterval(tick); } catch {} try { console.log('call end reason=' + JSON.stringify(call.state && call.state.endReason) + ' tx=' + txFrames + ' rx=' + rxFrames); } catch {} try { out.end(); } catch {} };
+  let alive = true;
+  const stop = () => { if (!alive) return; alive = false; s.onEvent = null; try { clearInterval(tick); } catch {} try { player.stop?.(); } catch {} try { console.log('call end reason=' + JSON.stringify(call.state && call.state.endReason) + ' tx=' + txFrames + ' rx=' + rxFrames); } catch {} try { out.end(); } catch {} };
   out.on('error', (e) => console.error('out stream ' + e.message));
   player.on?.('error', (e) => console.error('player ' + e.message));
   try { player.on('stateChange', (f, t) => console.log('player ' + (f && f.status) + ' -> ' + (t && t.status))); } catch {}
@@ -276,7 +278,7 @@ async function bridgeCall(voip, call, jid) {
     recv.on('data', (chunk) => { rxFrames++; try { s.streamAudio(chunk); } catch {} });
     console.log('receiver ok');
   } catch (e) { console.error('receiver ' + e.message); }
-  call.on?.('stateChange', (_from, to) => { if (to === voip.CallStatus.Ended) stop(); });
+  call.on?.('stateChange', (_from, to) => { const st = to && (to.status || to); if (String(st) === 'ended') stop(); });
   call.once?.('close', stop);
 }
 
