@@ -185,6 +185,7 @@ async function attachVoip(sock) {
   if (sock.__callMgr) return;
   let voip;
   try { voip = await import('baileys-voip'); } catch (e) { console.error('voip import', e.message); return; }
+  try { const ndc = await import('node-datachannel'); console.log('ndc loaded ' + (typeof (ndc.default || ndc).PeerConnection === 'function' ? 'ok' : 'no-peerconnection')); } catch (e) { console.error('ndc load failed: ' + e.message); }
   try {
     const mgr = voip.createCallManager(sock);
     sock.__callMgr = mgr;
@@ -197,6 +198,7 @@ async function attachVoip(sock) {
         const jid = offer.callerPn || offer.caller;
         console.log('incoming call from ' + jid);
         const call = await offer.accept();
+        try { call.on('stateChange', (f, t) => { const fs = f && f.status, ts = t && t.status; console.log('call state ' + fs + ' -> ' + ts + (String(ts) === String(voip.CallStatus.Ended) ? ' endReason=' + JSON.stringify(call.state && call.state.endReason) : '')); }); } catch (e) { console.error('statehook ' + e.message); }
         console.log('accepted, waiting active');
         await voip.entersState(call, voip.CallStatus.Active, 30000);
         console.log('call active');
@@ -233,7 +235,7 @@ async function bridgeCall(voip, call, jid) {
     frameBuf = Buffer.concat([frameBuf, pcm]);
     while (frameBuf.length >= 1920) { try { out.write(frameBuf.subarray(0, 1920)); } catch (e) { console.error('write ' + e.message); } frameBuf = frameBuf.subarray(1920); }
   };
-  const stop = () => { s.onEvent = null; try { out.end(); } catch {} };
+  const stop = () => { s.onEvent = null; try { console.log('call end reason=' + JSON.stringify(call.state && call.state.endReason)); } catch {} try { out.end(); } catch {} };
   out.on('error', (e) => console.error('out stream ' + e.message));
   player.on?.('error', (e) => console.error('player ' + e.message));
   call.on?.('error', (e) => console.error('call ' + e.message));
