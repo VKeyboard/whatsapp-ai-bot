@@ -11,6 +11,7 @@ import { resample24to16 } from './media.js';
 // OmniLens sign-in bot + Omni assistant. The OTP API below is used by the OmniLens app and must keep working.
 const { SUPABASE_URL, SUPABASE_KEY, PAIR_PHONE, ADMIN_TOKEN, GEMINI_KEY } = process.env;
 const SECOND_PHONE = (process.env.SECOND_PHONE || '249125032366').replace(/\D/g, '');
+const PAIR_NOW = process.env.PAIR_NOW === '1';
 const PORT = process.env.PORT || 3000;
 const logger = pino({ level: 'warn' });
 const FB_PROJECT = process.env.FB_PROJECT || 'omnilens-5bd41';
@@ -63,6 +64,7 @@ async function start() {
   curSock = sock;
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('messages.upsert', (ev) => { onMessages(ev, sock).catch(e => console.error('upsert', e.message)); });
+  sock.ev.on('call', (ev) => { try { console.log('call ev ' + JSON.stringify(ev).slice(0, 400)); } catch {} });
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) { lastQR = qr; status = 'waiting_for_scan';
       if (PAIR_PHONE && !state.creds.registered && !pairCode) { try { pairCode = await sock.requestPairingCode(PAIR_PHONE); status = 'waiting_for_pair_code'; } catch (e) { console.error('pair', e.message); } }
@@ -92,8 +94,8 @@ async function handleMessage(m, sock) {
   if (!m?.message || m.key.fromMe) return;
   const jid = m.key.remoteJid || '';
   if (!jid || /@(g\.us|broadcast|newsletter)$/.test(jid) || jid === 'status@broadcast') return;
-  console.log('msg in ' + jid + ' type=' + (msg.audioMessage ? 'audio' : 'text'));
   const msg = m.message;
+  console.log('msg in ' + jid + ' audio=' + !!msg.audioMessage);
   if (msg.protocolMessage || msg.reactionMessage || msg.senderKeyDistributionMessage || msg.pollUpdateMessage) return;
   const text = (msg.conversation || msg.extendedTextMessage?.text || msg.imageMessage?.caption || msg.videoMessage?.caption || '').trim();
   const audioMsg = msg.audioMessage;
@@ -168,10 +170,13 @@ async function attachVoip(sock) {
       try {
         if (offer.isGroup || offer.isVideo) { await offer.reject(); return; }
         const jid = offer.callerPn || offer.caller;
+        console.log('incoming call from ' + jid);
         const call = await offer.accept();
+        console.log('accepted, waiting active');
         await voip.entersState(call, voip.CallStatus.Active, 30000);
+        console.log('call active');
         await bridgeCall(voip, call, jid);
-      } catch (e) { console.error('incoming call', e.message); }
+      } catch (e) { console.error('incoming call ' + e.message); }
     });
     console.log('voip ready');
   } catch (e) { console.error('voip init', e.message); }
@@ -190,6 +195,7 @@ async function placeCall(jid, sock = curSock) {
 }
 
 async function bridgeCall(voip, call, jid) {
+  console.log('bridge start ' + jid);
   const { PassThrough } = await import('stream');
   const s = brain.sessionFor(jid);
   const player = voip.createAudioPlayer();
@@ -199,13 +205,15 @@ async function bridgeCall(voip, call, jid) {
   const stop = () => { s.onEvent = null; try { out.end(); } catch {} };
   try {
     const g = await s.turn({ text: 'المستخدم اتصل بيك. قول ترحيب قصير جدا في جملة واحدة واسأله يحب يساعد في ايه.' });
+    console.log('greet ok text=' + (g.text || '').slice(0, 60) + ' pcm=' + (g.audio?.length || 0));
     if (g.audio?.length) out.write(resample24to16(g.audio));
-  } catch (e) { console.error('greet', e.message); }
+  } catch (e) { console.error('greet ' + e.message); }
   s.onEvent = ({ audio }) => { if (audio?.length) { try { out.write(resample24to16(audio)); } catch {} } };
   try {
     const recv = call.receiver.subscribe(call.peer || jid);
     recv.on('data', (chunk) => { try { s.streamAudio(chunk); } catch {} });
-  } catch (e) { console.error('receiver', e.message); }
+    console.log('receiver ok');
+  } catch (e) { console.error('receiver ' + e.message); }
   call.on?.('stateChange', (_from, to) => { if (to === voip.CallStatus.Ended) stop(); });
   call.once?.('close', stop);
 }
@@ -306,13 +314,16 @@ async function startSecond() {
   secondSock = sock;
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('messages.upsert', (ev) => { onMessages(ev, sock).catch(e => console.error('upsert2', e.message)); });
+  sock.ev.on('call', (ev) => { try { console.log('call ev ' + JSON.stringify(ev).slice(0, 400)); } catch {} });
+  let asked = false;
   const ask = async () => {
-    if (state.creds.registered || secondStatus === 'connected') return;
+    if (!PAIR_NOW || asked || state.creds.registered || secondStatus === 'connected') return;
+    asked = true;
     try { const code = await sock.requestPairingCode(SECOND_PHONE); console.log('PAIRCODE ' + SECOND_PHONE + ' ' + code + ' at ' + new Date().toISOString()); }
-    catch (e) { console.error('paircode', e.message); }
+    catch (e) { console.error('paircode ' + e.message); asked = false; }
   };
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-    if (qr && !state.creds.registered) { secondStatus = 'waiting_for_pair_code'; await ask(); }
+    if (qr && !state.creds.registered) { secondStatus = 'waiting_for_pair_code'; if (PAIR_NOW) await ask(); }
     if (connection === 'open') { secondStatus = 'connected'; console.log('second connected ' + SECOND_PHONE); attachVoip(sock).catch(e => console.error('voip2', e.message)); }
     if (connection === 'close') {
       secondStatus = 'closed:' + lastDisconnect?.error?.output?.statusCode;
