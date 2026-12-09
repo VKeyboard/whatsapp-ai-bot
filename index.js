@@ -308,7 +308,7 @@ async function startSecond() {
   sock.ev.on('messages.upsert', (ev) => { onMessages(ev, sock).catch(e => console.error('upsert2', e.message)); });
   const ask = async () => {
     if (state.creds.registered || secondStatus === 'connected') return;
-    try { const code = await sock.requestPairingCode(SECOND_PHONE); console.log('PAIRCODE ' + SECOND_PHONE + ' ' + code); }
+    try { const code = await sock.requestPairingCode(SECOND_PHONE); console.log('PAIRCODE ' + SECOND_PHONE + ' ' + code + ' at ' + new Date().toISOString()); }
     catch (e) { console.error('paircode', e.message); }
   };
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
@@ -321,8 +321,5 @@ async function startSecond() {
       setTimeout(startSecond, 5000);
     }
   });
-  // keep a fresh pairing code available for the first 20 minutes while the phone is being linked
-  let tries = 0;
-  const t = setInterval(async () => { tries++; if (tries > 13 || secondStatus === 'connected' || state.creds.registered) { clearInterval(t); return; } await ask(); }, 90000);
-  t.unref?.();
+  // one code only: a new request invalidates the previous code while he is typing it
 }
