@@ -8,6 +8,9 @@ import { Brain } from './ai.js';
 import { MODEL, VOICES } from './live.js';
 import { resample24to16 } from './media.js';
 
+process.on('uncaughtException', (e) => { console.error('UNCAUGHT ' + ((e && e.stack) || e)); });
+process.on('unhandledRejection', (e) => { console.error('UNHANDLED ' + ((e && e.stack) || e)); });
+
 // OmniLens sign-in bot + Omni assistant. The OTP API below is used by the OmniLens app and must keep working.
 const { SUPABASE_URL, SUPABASE_KEY, PAIR_PHONE, ADMIN_TOKEN, GEMINI_KEY } = process.env;
 const SECOND_PHONE = (process.env.SECOND_PHONE || '249125032366').replace(/\D/g, '');
@@ -55,7 +58,7 @@ async function useDbAuth() {
     saveCreds: () => dbSet('creds', creds) };
 }
 
-let curSock = null, lastQR = null, status = 'starting', pairCode = null, callMgr = null, secondSock = null, secondStatus = 'idle';
+let curSock = null, lastQR = null, status = 'starting', pairCode = null, callMgr = null, secondSock = null, secondStatus = 'idle', callFailures = 0;
 
 async function start() {
   const { state, saveCreds } = SA ? await useFsAuth() : SUPABASE_URL ? await useDbAuth() : await useMultiFileAuthState('./auth');
@@ -169,6 +172,7 @@ async function attachVoip(sock) {
     mgr.on('incoming', async (offer) => {
       try {
         if (offer.isGroup || offer.isVideo) { await offer.reject(); return; }
+        if (callFailures > 2) { console.error('calls disabled after ' + callFailures + ' failures'); await offer.reject(); return; }
         const jid = offer.callerPn || offer.caller;
         console.log('incoming call from ' + jid);
         const call = await offer.accept();
@@ -203,6 +207,10 @@ async function bridgeCall(voip, call, jid) {
   const out = new PassThrough();
   player.play(voip.createAudioResource(out, { inputType: voip.StreamType.Raw }));
   const stop = () => { s.onEvent = null; try { out.end(); } catch {} };
+  out.on('error', (e) => console.error('out stream ' + e.message));
+  player.on?.('error', (e) => console.error('player ' + e.message));
+  call.on?.('error', (e) => console.error('call ' + e.message));
+  callFailures++;
   try {
     const g = await s.turn({ text: 'المستخدم اتصل بيك. قول ترحيب قصير جدا في جملة واحدة واسأله يحب يساعد في ايه.' });
     console.log('greet ok text=' + (g.text || '').slice(0, 60) + ' pcm=' + (g.audio?.length || 0));
@@ -211,6 +219,7 @@ async function bridgeCall(voip, call, jid) {
   s.onEvent = ({ audio }) => { if (audio?.length) { try { out.write(resample24to16(audio)); } catch {} } };
   try {
     const recv = call.receiver.subscribe(call.peer || jid);
+    recv.on('error', (e) => console.error('recv stream ' + e.message));
     recv.on('data', (chunk) => { try { s.streamAudio(chunk); } catch {} });
     console.log('receiver ok');
   } catch (e) { console.error('receiver ' + e.message); }
@@ -292,11 +301,13 @@ http.createServer(async (req, res) => {
   if (u.pathname === '/qr' && u.searchParams.get('t') === ADMIN_TOKEN) {
     if (!lastQR) { res.end(`status: ${status}${pairCode ? ' pair code: ' + pairCode : ''}`); return; }
     res.setHeader('Content-Type', 'image/png'); res.end(await QRCode.toBuffer(lastQR, { scale: 8 })); return; }
-  if (u.pathname === '/health') return jsonOut(res, 200, { status, second: secondStatus, ai: AI_ON, model: MODEL, voices: VOICES.length, voip: !!callMgr });
+  if (u.pathname === '/health') return jsonOut(res, 200, { status, second: secondStatus, ai: AI_ON, model: MODEL, voices: VOICES.length, voip: !!callMgr, callFailures });
   res.end('ok ' + status);
 }).listen(PORT);
 start();
 startSecond();
+const SELF_URL = process.env.RENDER_EXTERNAL_URL || 'https://whatsapp-ai-bot-ny9e.onrender.com';
+setInterval(() => { fetch(SELF_URL + '/health').catch(() => {}); }, 5 * 60000).unref?.();
 
 
 // ---------------- second number: Omni assistant line, kept separate from the OmniLens OTP line ----------------
