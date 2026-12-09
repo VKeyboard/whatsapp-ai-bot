@@ -191,7 +191,10 @@ async function attachVoip(sock) {
     // Give it a longer window and one retry before the call is lost.
     let dial = null;
     try {
-      const baseDial = voip.createNodeDatachannelDialer({ timeoutMs: 20000 });
+      const baseDial = voip.createNodeDatachannelDialer({
+        timeoutMs: 20000,
+        onSendStats: (st) => { try { console.log('relay send packets=' + st.sentPackets + ' bytes=' + st.sentBytes + ' shed=' + st.shedAll + ' maxBacklog=' + st.maxBacklog); } catch {} },
+      });
       dial = (endpoint, events) => {
         console.log('relay dial ' + JSON.stringify({ ip: endpoint && endpoint.ip, port: endpoint && endpoint.port }));
         return baseDial(endpoint, events).catch((e) => {
