@@ -91,7 +91,8 @@ async function handleMessage(m, sock) {
   const send = (payload) => sock.sendMessage(m.key.remoteJid, payload);
   if (!m?.message || m.key.fromMe) return;
   const jid = m.key.remoteJid || '';
-  if (!jid.endsWith('@s.whatsapp.net')) return;
+  if (!jid || /@(g\.us|broadcast|newsletter)$/.test(jid) || jid === 'status@broadcast') return;
+  console.log('msg in ' + jid + ' type=' + (msg.audioMessage ? 'audio' : 'text'));
   const msg = m.message;
   if (msg.protocolMessage || msg.reactionMessage || msg.senderKeyDistributionMessage || msg.pollUpdateMessage) return;
   const text = (msg.conversation || msg.extendedTextMessage?.text || msg.imageMessage?.caption || msg.videoMessage?.caption || '').trim();
