@@ -210,12 +210,20 @@ async function attachVoip(sock) {
         if (callFailures > 2) { console.error('calls disabled after ' + callFailures + ' failures'); await offer.reject(); return; }
         const jid = offer.callerPn || offer.caller;
         console.log('incoming call from ' + jid);
+        // Prewarm: open the live session and generate the greeting while the call is still connecting,
+        // so the assistant speaks as soon as the call is active instead of five seconds later.
+        let preS = null, preGreet = null;
+        try {
+          preS = brain.sessionFor(jid);
+          preGreet = preS.turn({ text: 'المستخدم اتصل بيك. قول ترحيب قصير جدا في جملة واحدة واسأله يحب يساعد في ايه.' });
+          preGreet.catch(() => {});
+        } catch (e) { console.error('prewarm ' + e.message); }
         const call = await offer.accept();
         try { call.on('stateChange', (f, t) => { const fs = f && f.status, ts = t && t.status; console.log('call state ' + fs + ' -> ' + ts + (String(ts) === String(voip.CallStatus.Ended) ? ' endReason=' + JSON.stringify(call.state && call.state.endReason) : '')); }); } catch (e) { console.error('statehook ' + e.message); }
         console.log('accepted, waiting active');
         await voip.entersState(call, voip.CallStatus.Active, 30000);
         console.log('call active');
-        await bridgeCall(voip, call, jid);
+        await bridgeCall(voip, call, jid, preS, preGreet);
       } catch (e) { console.error('incoming call ' + e.message); }
     });
     console.log('voip ready');
@@ -234,10 +242,10 @@ async function placeCall(jid, sock = curSock) {
   } catch (e) { console.error('place call', e.message); return false; }
 }
 
-async function bridgeCall(voip, call, jid) {
+async function bridgeCall(voip, call, jid, preS, preGreet) {
   console.log('bridge start ' + jid);
   const { PassThrough } = await import('stream');
-  const s = brain.sessionFor(jid);
+  const s = preS || brain.sessionFor(jid);
   const player = voip.createAudioPlayer();
   call.subscribe(player);
   const out = new PassThrough();
@@ -267,7 +275,7 @@ async function bridgeCall(voip, call, jid) {
   call.on?.('error', (e) => console.error('call ' + e.message));
   callFailures++;
   try {
-    const g = await s.turn({ text: 'المستخدم اتصل بيك. قول ترحيب قصير جدا في جملة واحدة واسأله يحب يساعد في ايه.' });
+    const g = preGreet ? await preGreet : await s.turn({ text: 'المستخدم اتصل بيك. قول ترحيب قصير جدا في جملة واحدة واسأله يحب يساعد في ايه.' });
     console.log('greet ok text=' + (g.text || '').slice(0, 60) + ' pcm=' + (g.audio?.length || 0));
     if (g.audio?.length) push(resample24to16(g.audio));
   } catch (e) { console.error('greet ' + e.message); }
