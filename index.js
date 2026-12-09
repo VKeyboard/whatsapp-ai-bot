@@ -187,7 +187,20 @@ async function attachVoip(sock) {
   try { voip = await import('baileys-voip'); } catch (e) { console.error('voip import', e.message); return; }
   try { const ndc = await import('node-datachannel'); console.log('ndc loaded ' + (typeof (ndc.default || ndc).PeerConnection === 'function' ? 'ok' : 'no-peerconnection')); } catch (e) { console.error('ndc load failed: ' + e.message); }
   try {
-    const mgr = voip.createCallManager(sock);
+    // Relay leg: WhatsApp's media relay bind is the step that failed on 2026-12-09 (relay_bind_failed).
+    // Give it a longer window and one retry before the call is lost.
+    let dial = null;
+    try {
+      const baseDial = voip.createNodeDatachannelDialer({ timeoutMs: 20000 });
+      dial = (endpoint, events) => {
+        console.log('relay dial ' + JSON.stringify({ ip: endpoint && endpoint.ip, port: endpoint && endpoint.port }));
+        return baseDial(endpoint, events).catch((e) => {
+          console.error('relay dial failed: ' + (e && e.message) + ' - retrying once');
+          return baseDial(endpoint, events);
+        });
+      };
+    } catch (e) { console.error('dialer ' + e.message); }
+    const mgr = voip.createCallManager(sock, dial ? { dialRelay: dial } : {});
     sock.__callMgr = mgr;
     if (sock === curSock) callMgr = mgr;
     mgr.on('error', (e) => console.error('call manager', e.message));
