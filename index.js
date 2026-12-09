@@ -14,7 +14,7 @@ process.on('unhandledRejection', (e) => { console.error('UNHANDLED ' + ((e && e.
 // OmniLens sign-in bot + Omni assistant. The OTP API below is used by the OmniLens app and must keep working.
 const { SUPABASE_URL, SUPABASE_KEY, PAIR_PHONE, ADMIN_TOKEN, GEMINI_KEY } = process.env;
 const SECOND_PHONE = (process.env.SECOND_PHONE || '249125032366').replace(/\D/g, '');
-const PAIR_NOW = process.env.PAIR_NOW === '1';
+const PAIR_NOW = process.env.PAIR_NOW !== '0';
 const PORT = process.env.PORT || 3000;
 const logger = pino({ level: 'warn' });
 const FB_PROJECT = process.env.FB_PROJECT || 'omnilens-5bd41';

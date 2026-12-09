@@ -1,7 +1,9 @@
 import WebSocket from 'ws';
 
 export const MODEL = process.env.GEMINI_MODEL || 'gemini-4-live';
-export const VOICES = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Aoede', 'Leda', 'Orus', 'Zephyr'];
+export const VOICES = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Leda', 'Orus', 'Zephyr', 'Callirrhoe', 'Autonoe',
+  'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Despina', 'Erinome', 'Algenib', 'Rasalgethi', 'Laomedeia', 'Achernar',
+  'Alnilam', 'Schedar', 'Gacrux', 'Pulcherrima', 'Achird', 'Zubenelgenubi', 'Vindemiatrix', 'Sadachbia', 'Sadaltager', 'Sulafat'];
 export const VOICE_AR = { Puck: 'باك', Charon: 'شارون', Kore: 'كوري', Fenrir: 'فينرير', Aoede: 'إيدي', Leda: 'ليدا', Orus: 'أوروس', Zephyr: 'زيفير' };
 
 export const SYSTEM = `انت مساعد ذكي على واتساب اسمك "أومني". بتتكلم مصري بسيط وودود.
