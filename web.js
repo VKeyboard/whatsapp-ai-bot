@@ -202,6 +202,56 @@ ${welcome ? `<div class="card"><b>One more step.</b><p class="mut">Connect Googl
  const r=await fetch('/api/contact',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:document.getElementById('em').value,message:document.getElementById('ms').value})});
  const j=await r.json();document.getElementById('s').textContent=j.ok?'Sent. Thank you.':'';document.getElementById('e').textContent=j.ok?'':(j.error||'Could not send');});</script>`, { user });
 
+
+  const callHtml = () => `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Call · ${SITE}</title>
+<style>body{margin:0;background:#0b0c10;color:#e9ecf2;font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;flex-direction:column;gap:18px;padding:24px;text-align:center}
+h1{font-size:24px;margin:0}.mut{color:#9aa3b2;font-size:14px;max-width:420px}
+button{cursor:pointer;border:0;border-radius:999px;padding:16px 30px;font-size:17px;font-weight:600;background:#6c8cff;color:#0b0c10}
+button.end{background:#ff6c6c}button:disabled{opacity:.5}
+#dot{width:12px;height:12px;border-radius:50%;background:#4a5162;display:inline-block;margin-inline-end:8px;vertical-align:middle}
+#dot.on{background:#7ce0a0;animation:p 1.2s infinite}@keyframes p{50%{opacity:.35}}
+#tx{min-height:44px;color:#c7cddb;font-size:15px;max-width:520px}</style></head><body>
+<h1><span id="dot"></span>${SITE} call</h1>
+<p class="mut" id="st">Tap Start and allow the microphone. Talk normally, ${SITE} hears you and answers.</p>
+<div id="tx"></div>
+<button id="go">Start call</button>
+<script>
+var ws=null,ctx=null,mic=null,proc=null,play=null,next=0,on=false;
+var go=document.getElementById('go'),st=document.getElementById('st'),dot=document.getElementById('dot'),tx=document.getElementById('tx');
+function b64ToI16(b64){var bin=atob(b64),n=bin.length>>1,out=new Int16Array(n);for(var i=0;i<n;i++){out[i]=(bin.charCodeAt(i*2)|(bin.charCodeAt(i*2+1)<<8))<<16>>16;}return out;}
+function playPcm(i16){ if(!play) return; var f=new Float32Array(i16.length); for(var i=0;i<i16.length;i++) f[i]=i16[i]/32768;
+  var buf=play.createBuffer(1,f.length,24000); buf.copyToChannel(f,0);
+  var src=play.createBufferSource(); src.buffer=buf; src.connect(play.destination);
+  var t=Math.max(play.currentTime+0.02,next); src.start(t); next=t+buf.duration; }
+function downsample(inRate,data){ if(inRate===16000) return data; var ratio=inRate/16000, n=Math.floor(data.length/ratio), out=new Int16Array(n);
+  for(var i=0;i<n;i++){ var s=Math.round(i*ratio), v=data[s]*32767; out[i]=v>32767?32767:(v<-32768?-32768:v); } return out; }
+function start(){ if(on) return; on=true; go.textContent='Connecting...'; go.disabled=true;
+  play=new (window.AudioContext||window.webkitAudioContext)({sampleRate:24000});
+  ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/callws');
+  ws.binaryType='arraybuffer';
+  ws.onmessage=function(ev){ try{ var m=JSON.parse(ev.data);
+    if(m.type==='ready'){ st.textContent='Connected. Talk now.'; dot.className='on'; go.textContent='End call'; go.disabled=false; go.className='end'; }
+    else if(m.type==='audio'){ playPcm(b64ToI16(m.data)); }
+    else if(m.type==='text'){ tx.textContent=m.text; }
+    else if(m.type==='error'){ st.textContent = m.error==='busy' ? 'Line busy, try again in a minute.' : 'Could not start the call.'; stop(); }
+  }catch(e){} };
+  ws.onclose=function(){ if(on) { st.textContent='Call ended.'; stop(); } };
+  navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}}).then(function(stream){
+    mic=stream; ctx=new (window.AudioContext||window.webkitAudioContext)(); var src=ctx.createMediaStreamSource(stream);
+    proc=ctx.createScriptProcessor(4096,1,1);
+    proc.onaudioprocess=function(e){ if(!ws||ws.readyState!==1) return; var d=e.inputBuffer.getChannelData(0); var i16=downsample(ctx.sampleRate,d); ws.send(i16.buffer); };
+    src.connect(proc); proc.connect(ctx.destination);
+    st.textContent='Ringing...';
+  }).catch(function(){ st.textContent='Microphone blocked. Allow the mic and reload.'; stop(); });
+}
+function stop(){ on=false; try{ws&&ws.send(JSON.stringify({type:'end'}));}catch(e){} try{ws&&ws.close();}catch(e){}
+  try{mic&&mic.getTracks().forEach(function(t){t.stop();});}catch(e){} try{proc&&proc.disconnect();}catch(e){}
+  try{ctx&&ctx.close();}catch(e){} try{play&&play.close();}catch(e){}
+  ws=null;mic=null;proc=null;ctx=null;play=null;next=0;dot.className='';go.textContent='Start call';go.disabled=false;go.className=''; }
+go.onclick=function(){ if(on) stop(); else start(); };
+</script></body></html>`;
+
   const send = (res, code, body, headers = {}) => {
     res.statusCode = code;
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -227,6 +277,7 @@ ${welcome ? `<div class="card"><b>One more step.</b><p class="mut">Connect Googl
         const rec = (await findUser(user.email)) || { email: user.email };
         return send(res, 200, app({ ...user, ...rec }, u.searchParams.get('welcome')));
       }
+      if (p === '/call') return send(res, 200, callHtml());
       if (p === '/terms') return send(res, 200, terms(user));
       if (p === '/privacy') return send(res, 200, privacy(user));
       if (p === '/contact') return send(res, 200, contact(user));

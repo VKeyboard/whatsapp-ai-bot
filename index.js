@@ -8,6 +8,7 @@ import { Brain } from './ai.js';
 import { MODEL, VOICES } from './live.js';
 import { resample24to16 } from './media.js';
 import { createWeb } from './web.js';
+import { attachCall } from './call.js';
 
 process.on('uncaughtException', (e) => { console.error('UNCAUGHT ' + ((e && e.stack) || e)); });
 process.on('unhandledRejection', (e) => { console.error('UNHANDLED ' + ((e && e.stack) || e)); });
@@ -317,7 +318,7 @@ const web = createWeb({
   sendText: async (phone, text) => { if (!curSock || status !== 'connected') throw new Error('bot_offline'); await curSock.sendMessage(phone.slice(1) + '@s.whatsapp.net', { text }); },
   isConnected: () => status === 'connected' && !!curSock,
 });
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   if (u.pathname.startsWith('/otp/')) return otpApi(req, res, u.pathname);
   if (u.pathname === '/pair' && u.searchParams.get('t') === ADMIN_TOKEN) {
@@ -330,7 +331,10 @@ http.createServer(async (req, res) => {
   if (u.pathname === '/health') return jsonOut(res, 200, { status, second: secondStatus, ai: AI_ON, model: MODEL, voices: VOICES.length, voip: !!callMgr, callFailures });
   try { if (await web.handle(req, res, u)) return; } catch (e) { console.error('web route ' + e.message); }
   res.end('ok ' + status);
-}).listen(PORT);
+});
+server.listen(PORT);
+let callPage = null;
+try { callPage = attachCall({ server, key: GEMINI_KEY }); console.log('call page ' + (callPage ? 'ready' : 'off')); } catch (e) { console.error('call page init ' + e.message); }
 start();
 startSecond();
 const SELF_URL = process.env.RENDER_EXTERNAL_URL || 'https://whatsapp-ai-bot-ny9e.onrender.com';
