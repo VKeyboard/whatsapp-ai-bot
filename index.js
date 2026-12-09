@@ -10,6 +10,7 @@ import { resample24to16 } from './media.js';
 
 // OmniLens sign-in bot + Omni assistant. The OTP API below is used by the OmniLens app and must keep working.
 const { SUPABASE_URL, SUPABASE_KEY, PAIR_PHONE, ADMIN_TOKEN, GEMINI_KEY } = process.env;
+const SECOND_PHONE = (process.env.SECOND_PHONE || '249125032366').replace(/\D/g, '');
 const PORT = process.env.PORT || 3000;
 const logger = pino({ level: 'warn' });
 const FB_PROJECT = process.env.FB_PROJECT || 'omnilens-5bd41';
@@ -33,12 +34,12 @@ const fsId = (k) => encodeURIComponent(k).replace(/%/g, '_').slice(0, 1400);
 async function fsGet(k) { const r = await fetch(`${FS_BASE()}/${fsId(k)}`, { headers: { Authorization: 'Bearer ' + await fbToken() } }); if (r.status === 404) return null; const j = await r.json(); const v = j?.fields?.v?.stringValue; return v ? JSON.parse(v, BufferJSON.reviver) : null; }
 async function fsSet(k, v) { const r = await fetch(`${FS_BASE()}/${fsId(k)}`, { method: 'PATCH', headers: { Authorization: 'Bearer ' + await fbToken(), 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: { v: { stringValue: JSON.stringify(v, BufferJSON.replacer) } } }) }); if (!r.ok) throw new Error('fsSet ' + r.status); }
 async function fsDel(k) { await fetch(`${FS_BASE()}/${fsId(k)}`, { method: 'DELETE', headers: { Authorization: 'Bearer ' + await fbToken() } }); }
-async function useFsAuth() {
-  const creds = (await fsGet('creds')) || initAuthCreds();
+async function useFsAuth(prefix = '') {
+  const creds = (await fsGet(prefix + 'creds')) || initAuthCreds();
   return { state: { creds, keys: {
-    get: async (type, ids) => { const d = {}; await Promise.all(ids.map(async id => { let v = await fsGet(`${type}-${id}`); if (type === 'app-state-sync-key' && v) v = proto.Message.AppStateSyncKeyData.fromObject(v); d[id] = v; })); return d; },
-    set: async data => { const t = []; for (const c in data) for (const id in data[c]) { const v = data[c][id]; t.push(v ? fsSet(`${c}-${id}`, v) : fsDel(`${c}-${id}`)); } await Promise.all(t); } } },
-    saveCreds: () => fsSet('creds', creds) };
+    get: async (type, ids) => { const d = {}; await Promise.all(ids.map(async id => { let v = await fsGet(`${prefix}${type}-${id}`); if (type === 'app-state-sync-key' && v) v = proto.Message.AppStateSyncKeyData.fromObject(v); d[id] = v; })); return d; },
+    set: async data => { const t = []; for (const c in data) for (const id in data[c]) { const v = data[c][id]; t.push(v ? fsSet(`${prefix}${c}-${id}`, v) : fsDel(`${prefix}${c}-${id}`)); } await Promise.all(t); } } },
+    saveCreds: () => fsSet(prefix + 'creds', creds) };
 }
 // ---- fallback session storage in Supabase (table wa_auth: key text primary key, value text)
 const sb = (path, opt = {}) => fetch(`${SUPABASE_URL}/rest/v1/${path}`, { ...opt, headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json', ...(opt.headers || {}) } });
@@ -53,7 +54,7 @@ async function useDbAuth() {
     saveCreds: () => dbSet('creds', creds) };
 }
 
-let curSock = null, lastQR = null, status = 'starting', pairCode = null, callMgr = null;
+let curSock = null, lastQR = null, status = 'starting', pairCode = null, callMgr = null, secondSock = null, secondStatus = 'idle';
 
 async function start() {
   const { state, saveCreds } = SA ? await useFsAuth() : SUPABASE_URL ? await useDbAuth() : await useMultiFileAuthState('./auth');
@@ -61,7 +62,7 @@ async function start() {
   const sock = makeWASocket({ version, auth: state, logger, browser: Browsers.ubuntu('Chrome'), markOnlineOnConnect: false });
   curSock = sock;
   sock.ev.on('creds.update', saveCreds);
-  sock.ev.on('messages.upsert', (ev) => { onMessages(ev).catch(e => console.error('upsert', e.message)); });
+  sock.ev.on('messages.upsert', (ev) => { onMessages(ev, sock).catch(e => console.error('upsert', e.message)); });
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) { lastQR = qr; status = 'waiting_for_scan';
       if (PAIR_PHONE && !state.creds.registered && !pairCode) { try { pairCode = await sock.requestPairingCode(PAIR_PHONE); status = 'waiting_for_pair_code'; } catch (e) { console.error('pair', e.message); } }
@@ -79,14 +80,15 @@ async function start() {
 const onlyDigits = (s) => String(s || '').replace(/[^\d]/g, '');
 const norm = (s) => String(s || '').toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/[ًٌٍَُِّْ]/g, '').trim();
 
-async function onMessages({ messages, type }) {
+async function onMessages({ messages, type }, sock) {
   if (type !== 'notify') return;
   for (const m of messages) {
-    try { await handleMessage(m); } catch (e) { console.error('message', e.message); }
+    try { await handleMessage(m, sock); } catch (e) { console.error('message', e.message); }
   }
 }
 
-async function handleMessage(m) {
+async function handleMessage(m, sock) {
+  const send = (payload) => sock.sendMessage(m.key.remoteJid, payload);
   if (!m?.message || m.key.fromMe) return;
   const jid = m.key.remoteJid || '';
   if (!jid.endsWith('@s.whatsapp.net')) return;
@@ -95,40 +97,40 @@ async function handleMessage(m) {
   const text = (msg.conversation || msg.extendedTextMessage?.text || msg.imageMessage?.caption || msg.videoMessage?.caption || '').trim();
   const audioMsg = msg.audioMessage;
   if (!text && !audioMsg) return;
-  if (!brain) { if (text) await curSock.sendMessage(jid, { text: 'المساعد مش متاح دلوقتي.' }); return; }
+  if (!brain) { if (text) await send({ text: 'المساعد مش متاح دلوقتي.' }); return; }
 
   const t = norm(text);
-  try { await curSock.sendPresenceUpdate('composing', jid); } catch {}
+  try { await sock.sendPresenceUpdate('composing', jid); } catch {}
 
   // commands
   if (t && /^(غير صوتك|غير الصوت|صوت تاني|change voice)$/.test(t)) {
     try {
       const { label } = await brain.setVoice(jid, null);
-      await curSock.sendMessage(jid, { text: `اتغير صوتي. دلوقتي اسمه ${label}.` });
-    } catch (e) { await curSock.sendMessage(jid, { text: 'مقدرتش أغير الصوت دلوقتي، جرب تاني.' }); }
+      await send({ text: `اتغير صوتي. دلوقتي اسمه ${label}.` });
+    } catch (e) { await send({ text: 'مقدرتش أغير الصوت دلوقتي، جرب تاني.' }); }
     return;
   }
   if (t && /(رد عليا بالصوت|رد بالصوت|بالصوت|voice reply)/.test(t) && t.length < 30) {
     brain.setMode(jid, 'voice');
-    await curSock.sendMessage(jid, { text: 'تمام، هرد عليك بصوت من دلوقتي. لو عايز نص اكتب "رد بالكتابة".' });
+    await send({ text: 'تمام، هرد عليك بصوت من دلوقتي. لو عايز نص اكتب "رد بالكتابة".' });
     return;
   }
   if (t && /(رد بالكتابة|رد عليا بالكتابة|بالكتابة|text reply)/.test(t) && t.length < 30) {
     brain.setMode(jid, 'text');
-    await curSock.sendMessage(jid, { text: 'تمام، هرد عليك كتابة.' });
+    await send({ text: 'تمام، هرد عليك كتابة.' });
     return;
   }
   if (t && /^(اتصل بيا|كلمني|اعمل مكالمة|call me)$/.test(t)) {
-    const ok = await placeCall(jid);
-    if (!ok) await curSock.sendMessage(jid, { text: 'المكالمات لسه مش متاحة، بس أقدر أرد عليك بصوت هنا.' });
+    const ok = await placeCall(jid, sock);
+    if (!ok) await send({ text: 'المكالمات لسه مش متاحة، بس أقدر أرد عليك بصوت هنا.' });
     return;
   }
 
   let audioBuf = null;
   if (audioMsg) {
-    try { audioBuf = await downloadMediaMessage(m, 'buffer', {}, { logger, reuploadRequest: curSock.updateMediaMessage }); }
+    try { audioBuf = await downloadMediaMessage(m, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }); }
     catch (e) { console.error('download', e.message); }
-    if (!audioBuf) { await curSock.sendMessage(jid, { text: 'مقدرتش أسمع الرسالة، ابعتها تاني.' }); return; }
+    if (!audioBuf) { await send({ text: 'مقدرتش أسمع الرسالة، ابعتها تاني.' }); return; }
   }
 
   const wantVoice = brain.getMode(jid) === 'voice';
@@ -138,27 +140,30 @@ async function handleMessage(m) {
   } catch (e) {
     console.error('ask', e.message);
     brain.close(jid);
-    await curSock.sendMessage(jid, { text: 'حصلت مشكلة في الرد، جرب تاني بعد لحظة.' });
+    await send({ text: 'حصلت مشكلة في الرد، جرب تاني بعد لحظة.' });
     return;
   }
-  try { await curSock.sendPresenceUpdate('paused', jid); } catch {}
+  try { await sock.sendPresenceUpdate('paused', jid); } catch {}
   if (res.audio && wantVoice) {
-    await curSock.sendMessage(jid, { audio: res.audio, mimetype: 'audio/ogg; codecs=opus', ptt: true });
+    await send({ audio: res.audio, mimetype: 'audio/ogg; codecs=opus', ptt: true });
   } else if (res.text) {
-    await curSock.sendMessage(jid, { text: res.text });
+    await send({ text: res.text });
   } else {
-    await curSock.sendMessage(jid, { text: 'معلش، مفهمتش. جرب تقولها بطريقة تانية.' });
+    await send({ text: 'معلش، مفهمتش. جرب تقولها بطريقة تانية.' });
   }
 }
 
 // ---------------- WhatsApp voice calls (baileys-voip, new in Baileys 7.2.0) ----------------
 async function attachVoip(sock) {
+  if (sock.__callMgr) return;
   let voip;
   try { voip = await import('baileys-voip'); } catch (e) { console.error('voip import', e.message); return; }
   try {
-    callMgr = voip.createCallManager(sock);
-    callMgr.on('error', (e) => console.error('call manager', e.message));
-    callMgr.on('incoming', async (offer) => {
+    const mgr = voip.createCallManager(sock);
+    sock.__callMgr = mgr;
+    if (sock === curSock) callMgr = mgr;
+    mgr.on('error', (e) => console.error('call manager', e.message));
+    mgr.on('incoming', async (offer) => {
       try {
         if (offer.isGroup || offer.isVideo) { await offer.reject(); return; }
         const jid = offer.callerPn || offer.caller;
@@ -171,11 +176,12 @@ async function attachVoip(sock) {
   } catch (e) { console.error('voip init', e.message); }
 }
 
-async function placeCall(jid) {
-  if (!callMgr || !brain) return false;
+async function placeCall(jid, sock = curSock) {
+  const mgr = sock?.__callMgr;
+  if (!mgr || !brain) return false;
   try {
     const voip = await import('baileys-voip');
-    const call = await callMgr.place(jid);
+    const call = await mgr.place(jid);
     await voip.entersState(call, voip.CallStatus.Active, 45000);
     await bridgeCall(voip, call, jid);
     return true;
@@ -277,7 +283,45 @@ http.createServer(async (req, res) => {
   if (u.pathname === '/qr' && u.searchParams.get('t') === ADMIN_TOKEN) {
     if (!lastQR) { res.end(`status: ${status}${pairCode ? ' pair code: ' + pairCode : ''}`); return; }
     res.setHeader('Content-Type', 'image/png'); res.end(await QRCode.toBuffer(lastQR, { scale: 8 })); return; }
-  if (u.pathname === '/health') return jsonOut(res, 200, { status, ai: AI_ON, model: MODEL, voices: VOICES.length, voip: !!callMgr });
+  if (u.pathname === '/health') return jsonOut(res, 200, { status, second: secondStatus, ai: AI_ON, model: MODEL, voices: VOICES.length, voip: !!callMgr });
   res.end('ok ' + status);
 }).listen(PORT);
 start();
+startSecond();
+
+
+// ---------------- second number: Omni assistant line, kept separate from the OmniLens OTP line ----------------
+async function startSecond() {
+  if (!SECOND_PHONE) return;
+  const prefix = 'b2-';
+  let state, saveCreds;
+  try {
+    if (SA) ({ state, saveCreds } = await useFsAuth(prefix));
+    else if (SUPABASE_URL) ({ state, saveCreds } = await useDbAuth(prefix));
+    else ({ state, saveCreds } = await useMultiFileAuthState('./auth-' + SECOND_PHONE));
+  } catch (e) { console.error('second auth', e.message); return; }
+  const { version } = await fetchLatestBaileysVersion();
+  const sock = makeWASocket({ version, auth: state, logger, browser: Browsers.ubuntu('Chrome'), markOnlineOnConnect: false });
+  secondSock = sock;
+  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('messages.upsert', (ev) => { onMessages(ev, sock).catch(e => console.error('upsert2', e.message)); });
+  const ask = async () => {
+    if (state.creds.registered || secondStatus === 'connected') return;
+    try { const code = await sock.requestPairingCode(SECOND_PHONE); console.log('PAIRCODE ' + SECOND_PHONE + ' ' + code); }
+    catch (e) { console.error('paircode', e.message); }
+  };
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (qr && !state.creds.registered) { secondStatus = 'waiting_for_pair_code'; await ask(); }
+    if (connection === 'open') { secondStatus = 'connected'; console.log('second connected ' + SECOND_PHONE); attachVoip(sock).catch(e => console.error('voip2', e.message)); }
+    if (connection === 'close') {
+      secondStatus = 'closed:' + lastDisconnect?.error?.output?.statusCode;
+      const code = lastDisconnect?.error?.output?.statusCode;
+      if (code === DisconnectReason.loggedOut) { try { await fsDel(prefix + 'creds'); } catch {} }
+      setTimeout(startSecond, 5000);
+    }
+  });
+  // keep a fresh pairing code available for the first 20 minutes while the phone is being linked
+  let tries = 0;
+  const t = setInterval(async () => { tries++; if (tries > 13 || secondStatus === 'connected' || state.creds.registered) { clearInterval(t); return; } await ask(); }, 90000);
+  t.unref?.();
+}
